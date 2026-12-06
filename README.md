@@ -42,8 +42,8 @@ A Mac app that plays the quest grind in **Soundmap** for you. It reads the game 
 
 ## Install
 
-1. Download `Soundmap-Stat-Tools-x.y.z.zip` from [Releases](../../releases) and unzip it.
-2. Move **Soundmap Stat Tools.app** to Applications.
+1. Download `Soundmap-Stat-Tools-x.y.z.dmg` from [Releases](../../releases) and open it.
+2. Drag **Soundmap Stat Tools** onto the **Applications** folder in the window that opens, then eject the disk. (A `.zip` of the app is there too, if you'd rather unzip it yourself.)
 3. Open it. The app isn't notarized by Apple, so macOS blocks it the first time. Go to **System Settings → Privacy & Security**, scroll down, and click **Open Anyway**.
 4. Give it the two permissions it asks for:
    - **Screen Recording:** so it can see the game window. It only captures that window.
@@ -71,7 +71,7 @@ cd soundmap-stat-tools
 - **Widget:** the desktop widget is included when an *Apple Development* certificate is in your keychain. A free Apple account in Xcode gives you one.
 - **Team ID:** read from the certificate automatically. Set `TEAM_ID=XXXXXXXXXX ./build.sh` to choose a different one.
 - **No certificate:** the app is signed ad hoc and the widget is left out.
-- **Release zip:** `./build.sh --release` makes the zip for a GitHub release in `dist/`.
+- **Release files:** `./build.sh --release` makes the disk image and the zip for a GitHub release in `dist/`. Finder lays out the disk image window, so macOS may ask once to let your terminal control Finder.
 
 ## Known limits
 

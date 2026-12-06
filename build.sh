@@ -3,7 +3,7 @@
 #
 #   ./build.sh             build
 #   ./build.sh --install   build, then copy into /Applications (quits a running copy first)
-#   ./build.sh --release   build without the widget (works on any Mac) and zip it into dist/ for a GitHub release
+#   ./build.sh --release   build without the widget (works on any Mac) and put a disk image and a zip in dist/ for a GitHub release
 #
 # Signing: if an "Apple Development" or "Developer ID" certificate is in your keychain, the app is signed with it
 # and the desktop widget is included (the widget needs a real certificate). Your team ID is read from the
@@ -92,5 +92,8 @@ if [[ $RELEASE == 1 ]]; then
   ZIP="dist/Soundmap-Stat-Tools-$VERSION.zip"
   rm -f "$ZIP"
   ditto -c -k --keepParent "$APP" "$ZIP"
-  echo "Release zip: $PWD/$ZIP ($(du -h "$ZIP" | cut -f1)) — attach it to a GitHub release"
+  echo "Release zip: $PWD/$ZIP ($(du -h "$ZIP" | cut -f1))"
+  # Disk image with the drag-to-Applications window
+  tools/make_dmg.sh "$APP" "dist/Soundmap-Stat-Tools-$VERSION.dmg"
+  echo "Attach both to the GitHub release."
 fi
