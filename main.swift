@@ -839,6 +839,25 @@ enum Debug {
         cfg.showsCursor = false
         return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
     }
+
+    /// This app's own main window (for promo pictures).
+    static func captureOwnWindow() async throws -> CGImage? {
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+        let me = ProcessInfo.processInfo.processIdentifier
+        guard let win = content.windows.filter({ $0.owningApplication?.processID == me && $0.frame.width > 400 && $0.frame.height > 300 })
+            .max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }) else { return nil }
+        let filter = SCContentFilter(desktopIndependentWindow: win)
+        let cfg = SCStreamConfiguration()
+        let scale = CGFloat(filter.pointPixelScale)
+        cfg.width = Int(win.frame.width * scale); cfg.height = Int(win.frame.height * scale)
+        cfg.showsCursor = false; cfg.ignoreShadowsSingleWindow = true
+        return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+    }
+
+    static func writePNG(_ img: CGImage, to url: URL) {
+        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else { return }
+        CGImageDestinationAddImage(dest, img, nil); CGImageDestinationFinalize(dest)
+    }
 }
 
 // MARK: - Activity events and reward pictures
@@ -1204,6 +1223,8 @@ final class Engine: ObservableObject {
     private var escMonitor: Any?
     private var balanceBeforeOpen: Int?
     private var pendingPrice: Int?
+    private var openCharged = false               // the balance dropped after tapping Open: never tap it again for this drop
+    private var holdOpenUntil = Date.distantPast  // don't open another drop before this (a paid card may still be coming)
     private var pendingSale = 0
     private var cycleStart: Date?
     private var skipSignature: String?
@@ -1465,6 +1486,23 @@ final class Engine: ObservableObject {
     }
 
     /// Timers the Dashboard counts down to. Quest re-check only shows while every quest is waiting.
+    /// Promo pictures (hidden switch): `defaults write local.soundmaptools promoCapture -bool YES`.
+    /// While running, every ~3 s it saves what the game shows plus this app's window at the same moment,
+    /// to ~/Library/Application Support/Soundmap Stat Tools/promo/, with a note of what the bot was doing.
+    var promoLastAt = Date.distantPast
+    func promoTick() async {
+        guard running, Store.bool("promoCapture", false), Date().timeIntervalSince(promoLastAt) > 3,
+              let (game, _) = lastFrame else { return }
+        promoLastAt = Date()
+        let dir = Categories.dataFolder.appendingPathComponent("promo", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let f = DateFormatter(); f.dateFormat = "HHmmss"
+        let stamp = f.string(from: Date())
+        Debug.writePNG(game, to: dir.appendingPathComponent("\(stamp)-game.png"))
+        if let me = try? await Debug.captureOwnWindow() { Debug.writePNG(me, to: dir.appendingPathComponent("\(stamp)-app.png")) }
+        try? "\(phaseText)\n\(questTitle)".write(to: dir.appendingPathComponent("\(stamp).txt"), atomically: true, encoding: .utf8)
+    }
+
     func scheduledActions() -> [(name: String, at: Date)] {
         var out: [(name: String, at: Date)] = []
         if mode == .quests {
@@ -1698,6 +1736,7 @@ final class Engine: ObservableObject {
         task = Task { [weak self] in
             while let self, !Task.isCancelled, self.running {
                 if self.mode == .quests { await self.questTick() } else { await self.tick() }
+                await self.promoTick()
                 // Mid-sequence: poll quickly. Waiting for drops: use the user's interval.
                 let wait = self.mode == .quests ? 0.03 : self.phase == .searching ? self.interval : 0.15
                 try? await Task.sleep(for: .seconds(wait))
@@ -1893,7 +1932,11 @@ final class Engine: ObservableObject {
                 if startBalance == nil { startBalance = b; note("Starting balance: \(fmt(b)) coins") }
                 if let before = balanceBeforeOpen, case .searching = phase, b != before {
                     let actual = before - b + pendingSale
-                    if let p = pendingPrice, p != actual { note("⚠︎ Balance says that drop cost \(fmt(actual)), button said \(fmt(p))") }
+                    if let p = pendingPrice, p != actual {
+                        note("⚠︎ Balance says that drop cost \(fmt(actual)), button said \(fmt(p))")
+                        // Count what was really paid, so the budget stays right.
+                        if actual > p { spent += actual - p; lifeSpent += actual - p }
+                    }
                     balanceBeforeOpen = nil; pendingPrice = nil; pendingSale = 0
                 }
                 balance = b
@@ -1923,8 +1966,10 @@ final class Engine: ObservableObject {
             let cost = s.openCost ?? 0
             if budget > 0, spent + cost > budget { stop("Budget reached: spent \(fmt(spent)) of \(fmt(budget))."); return }
             if let b = balance, b < cost { stop("Not enough coins (\(fmt(b)) < \(fmt(cost)))."); return }
+            guard now >= holdOpenUntil else { return }   // a paid drop's card may still be coming
             balanceBeforeOpen = balance
             pendingPrice = cost
+            openCharged = false
             cycleStart = now
             await press(o, in: win)
             note("Opening \(s.rarity ?? "?") · \(s.genre ?? "?") drop for \(fmt(cost)) coins…")
@@ -1937,13 +1982,24 @@ final class Engine: ObservableObject {
                 await handleCard(s, win); return
             }
             let waited = now.timeIntervalSince(since)
-            if let o = s.openButton, waited > 1.2 {
+            // Soundmap takes the coins the moment Open is tapped, but the card can take 2–5 s to appear and the
+            // Open screen stays up meanwhile. Tapping again then buys a second drop, so only tap again when the
+            // balance shows the first tap didn't go through.
+            if let o = s.openButton, waited > 2.5, !openCharged {
+                let fresh = await read(img, accurate: true)
+                guard let b = fresh.balance, let before = balanceBeforeOpen else {
+                    if waited > 8 { note("No card appeared and the balance couldn't be read — not tapping Open again."); holdOpenUntil = now.addingTimeInterval(8); phase = .searching }
+                    return
+                }
+                if b < before { openCharged = true; return }        // paid: the card is on its way
+                guard b == before else { return }                    // misread: never risk paying twice
                 if tries >= 3 { note("Open didn't respond after 3 tries — back to searching."); phase = .searching; return }
                 retried(tries)
                 await press(o, in: win)
                 phase = .opening(since: now, tries: tries + 1)
-            } else if waited > 8 {
-                note("No card appeared — back to searching.")
+            } else if waited > (openCharged ? 12 : 8) {
+                note(openCharged ? "Paid for the drop but no card appeared yet — waiting before opening another." : "No card appeared — back to searching.")
+                if openCharged { holdOpenUntil = now.addingTimeInterval(8) }
                 phase = .searching
             }
 
