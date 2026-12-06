@@ -4,7 +4,7 @@ A Mac app that plays the quest grind in **Soundmap** for you. It reads the game 
 
 > **Unofficial.** This project isn't affiliated with or endorsed by Soundmap. Automating a game can break its terms of service and put your account at risk. Use it at your own risk.
 
-![Dashboard](docs/dashboard.png)
+![Quests on autopilot: the game's reward card next to the app's Dashboard](docs/promo-quests.jpg)
 
 ## What it does
 
@@ -16,6 +16,12 @@ A Mac app that plays the quest grind in **Soundmap** for you. It reads the game 
 - **Drops mode:** opens map drops within a coin budget and the rarities you choose.
 - **Dashboard:** shows the current quest's progress, a countdown to the next action, quests per hour, and pictures of every reward collected this session.
 - **Extras:** a desktop widget (build from source), notifications, and a built-in guide.
+
+![Trader+ re-rolls: Soundmap's unlimited re-roll popup next to the Dashboard](docs/promo-trader.jpg)
+
+![Trading: a trade offer in the inbox next to the Dashboard](docs/promo-trading.jpg)
+
+![Drops mode: a drop's reward card next to the coin count](docs/promo-drops.jpg)
 
 ## Safety rules it always follows
 
