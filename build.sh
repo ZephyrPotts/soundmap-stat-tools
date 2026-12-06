@@ -1,0 +1,96 @@
+#!/bin/zsh
+# Builds "Soundmap Stat Tools.app" next to this script.
+#
+#   ./build.sh             build
+#   ./build.sh --install   build, then copy into /Applications (quits a running copy first)
+#   ./build.sh --release   build without the widget (works on any Mac) and zip it into dist/ for a GitHub release
+#
+# Signing: if an "Apple Development" or "Developer ID" certificate is in your keychain, the app is signed with it
+# and the desktop widget is included (the widget needs a real certificate). Your team ID is read from the
+# certificate; set TEAM_ID=XXXXXXXXXX to override. Without a certificate the app is signed ad hoc, without the widget.
+set -e
+cd "$(dirname "$0")"
+APP="Soundmap Stat Tools.app"
+VERSION="1.0.0"
+BUILD="$(date +%Y%m%d.%H%M)"
+WEXT="$APP/Contents/PlugIns/QuestWidget.appex"
+RELEASE=0; [[ "$1" == "--release" ]] && RELEASE=1
+
+IDENTITY=""
+if [[ $RELEASE == 0 ]]; then
+  IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development|Developer ID/ {print $2; exit}')
+fi
+if [[ -n "$IDENTITY" && -z "$TEAM_ID" ]]; then
+  TEAM_ID=$(security find-certificate -c "$IDENTITY" -p | openssl x509 -noout -subject -nameopt multiline \
+            | awk -F' = ' '/organizationalUnitName/ {print $2; exit}')
+fi
+APP_GROUP=""
+[[ -n "$IDENTITY" && -n "$TEAM_ID" ]] && APP_GROUP="$TEAM_ID.soundmaptools"
+
+rm -rf "$APP" build
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" build
+
+# Icon
+swift make_icon.swift build/AppIcon.iconset
+iconutil -c icns build/AppIcon.iconset -o "$APP/Contents/Resources/AppIcon.icns"
+
+# Info.plist for the app and the widget (SMTAppGroup tells both where the shared stats file lives)
+plist() {   # name, display name, bundle id, executable, package type, extra keys
+  cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>$1</string>
+  <key>CFBundleDisplayName</key><string>$2</string>
+  <key>CFBundleIdentifier</key><string>$3</string>
+  <key>CFBundleExecutable</key><string>$4</string>
+  <key>CFBundlePackageType</key><string>$5</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>$BUILD</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>SMTAppGroup</key><string>$APP_GROUP</string>
+$6
+</dict></plist>
+EOF
+}
+
+# App
+swiftc -O -swift-version 5 main.swift -o "$APP/Contents/MacOS/SoundMapTools" \
+  -framework SwiftUI -framework ScreenCaptureKit -framework Vision -framework WidgetKit
+plist "Soundmap Stat Tools" "Soundmap Stat Tools" "local.soundmaptools" "SoundMapTools" "APPL" \
+  '  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>NSHighResolutionCapable</key><true/>' > "$APP/Contents/Info.plist"
+
+if [[ -n "$APP_GROUP" ]]; then
+  # Widget extension (needs a real certificate for its app group)
+  mkdir -p "$WEXT/Contents/MacOS"
+  swiftc -O -swift-version 5 -parse-as-library -application-extension widget.swift -o "$WEXT/Contents/MacOS/QuestWidget" \
+    -framework SwiftUI -framework WidgetKit
+  plist "QuestWidget" "Soundmap Quests" "local.soundmaptools.widget" "QuestWidget" 'XPC!' \
+    '  <key>NSExtension</key><dict>
+    <key>NSExtensionPointIdentifier</key><string>com.apple.widgetkit-extension</string>
+  </dict>' > "$WEXT/Contents/Info.plist"
+  sed "s/APP_GROUP_PLACEHOLDER/$APP_GROUP/" widget.entitlements > build/widget.entitlements
+  sed "s/APP_GROUP_PLACEHOLDER/$APP_GROUP/" app.entitlements > build/app.entitlements
+  codesign --force --sign "$IDENTITY" --entitlements build/widget.entitlements "$WEXT"
+  codesign --force --sign "$IDENTITY" --entitlements build/app.entitlements "$APP"
+  echo "Built $PWD/$APP $VERSION ($BUILD) — signed by $IDENTITY, widget included"
+else
+  codesign --force --sign - "$APP"
+  echo "Built $PWD/$APP $VERSION ($BUILD) — signed ad hoc, no widget"
+fi
+
+if [[ "$1" == "--install" ]]; then
+  pkill -x SoundMapTools 2>/dev/null || true
+  rm -rf "/Applications/$APP" "/Applications/SoundMap Tools.app"     # (also the copy from before the rename)
+  ditto "$APP" "/Applications/$APP"
+  echo "Installed /Applications/$APP"
+fi
+
+if [[ $RELEASE == 1 ]]; then
+  mkdir -p dist
+  ZIP="dist/Soundmap-Stat-Tools-$VERSION.zip"
+  rm -f "$ZIP"
+  ditto -c -k --keepParent "$APP" "$ZIP"
+  echo "Release zip: $PWD/$ZIP ($(du -h "$ZIP" | cut -f1)) — attach it to a GitHub release"
+fi

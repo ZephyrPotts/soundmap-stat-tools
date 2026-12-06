@@ -1,0 +1,88 @@
+# Soundmap Stat Tools
+
+A Mac app that plays the quest grind in **Soundmap** for you. It reads the game window, finishes merge quests, claims rewards, handles trades and keeps going until you stop it.
+
+> **Unofficial.** This project isn't affiliated with or endorsed by Soundmap. Automating a game can break its terms of service and put your account at risk. Use it at your own risk.
+
+![Dashboard](docs/dashboard.png)
+
+## What it does
+
+- **Quests:** opens each merge quest, adds songs the game already lists for it (commons first), unlocks it, opens the reward drop and collects the song. It claims finished (✓) quests as it comes across them, and does the cheapest quests first.
+- **Memory:** remembers which quests it couldn't do and why, then re-tries them when a new song arrives or after a few minutes.
+- **Trades:** accepts fair trade offers in your inbox (same number of songs, same-or-better rarity, 2-for-1 in your favour) and declines unfair ones.
+- **Market offers:** posts Common/Uncommon songs on a schedule you choose.
+- **Trader+ (Super Trader Boost):** re-rolls quests until they become “Trade with ≤ N people”, using Soundmap's unlimited re-roll popup.
+- **Drops mode:** opens map drops within a coin budget and the rarities you choose.
+- **Dashboard:** shows the current quest's progress, a countdown to the next action, quests per hour, and pictures of every reward collected this session.
+- **Extras:** a desktop widget (build from source), notifications, and a built-in guide.
+
+## Safety rules it always follows
+
+- **Coins:** never spends them on quests. It only opens free “Open drop” rewards.
+- **Shinies:** never trades, merges, posts or sells a shiny. It spots them by the glow around the rarity chip, remembers them for the session, and ignores any trade it isn't sure about.
+- **Trades it can't read:** never declines a trade it couldn't fully read.
+- **Re-roll:** never presses Re-roll unless you've turned Trader+ on.
+- **Phone gestures:** never taps the iPhone home bar, which would close the game.
+- **New installs:** everything that sells, trades, posts or spends starts **off**. You switch on what you want.
+
+## Requirements
+
+- **Mac:** macOS 14 or later.
+- **Soundmap**, running either:
+  - through **iPhone Mirroring** (macOS 15+ with an iPhone on iOS 18+), or
+  - as the iPhone/iPad app on an Apple-silicon Mac.
+- **Language:** the game must be in English. The bot reads on-screen text.
+
+## Install
+
+1. Download `Soundmap-Stat-Tools-x.y.z.zip` from [Releases](../../releases) and unzip it.
+2. Move **Soundmap Stat Tools.app** to Applications.
+3. Open it. The app isn't notarized by Apple, so macOS blocks it the first time. Go to **System Settings → Privacy & Security**, scroll down, and click **Open Anyway**.
+4. Give it the two permissions it asks for:
+   - **Screen Recording:** so it can see the game window. It only captures that window.
+   - **Accessibility:** so it can tap and scroll in the game, and so Esc stops it from anywhere.
+5. In **Settings → Advanced → Game window**, choose **iPhone Mirroring** if that's how you play.
+
+## Use
+
+1. Open Soundmap on the map screen.
+2. Choose **Quests** or **Drops** and press **Start**.
+3. Press **Esc** anywhere to stop.
+
+Check the **Settings** tab before your first run. Selling, trading, market offers and Trader+ each have their own switch.
+
+## Build from source
+
+You need the Xcode command line tools (`xcode-select --install`).
+
+```bash
+git clone https://github.com/ZephyrPotts/soundmap-stat-tools.git
+cd soundmap-stat-tools
+./build.sh --install
+```
+
+- **Widget:** the desktop widget is included when an *Apple Development* certificate is in your keychain. A free Apple account in Xcode gives you one.
+- **Team ID:** read from the certificate automatically. Set `TEAM_ID=XXXXXXXXXX ./build.sh` to choose a different one.
+- **No certificate:** the app is signed ad hoc and the widget is left out.
+- **Release zip:** `./build.sh --release` makes the zip for a GitHub release in `dist/`.
+
+## Known limits
+
+- **Screen layouts:** tuned and tested on one iPhone. Other screen sizes may misread some screens.
+- **Reading mistakes:** text reading can misread names or numbers. The bot double-checks anything it's about to merge, sell or trade, and skips what it isn't sure about.
+- **Speed:** game animations limit it, at roughly 5 seconds per quest at best.
+- **Game updates:** a change to Soundmap's layout can break it until the bot is updated.
+
+## Reporting a problem
+
+The bot saves what it saw when something unexpected happens:
+
+- `~/Library/Application Support/Soundmap Stat Tools/log.txt` is the activity log.
+- `~/Library/Application Support/Soundmap Stat Tools/debug/` holds screenshots, each with a `.txt` file of the text it read.
+
+Attach the matching screenshot and a few log lines to your [issue](../../issues/new/choose). Blur out any usernames you don't want public.
+
+## License
+
+[MIT](LICENSE)
