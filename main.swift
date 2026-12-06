@@ -10,6 +10,7 @@ import VideoToolbox
 import UniformTypeIdentifiers
 import WidgetKit
 import UserNotifications
+import Carbon
 
 // MARK: - Categories (rarities + genres), editable as JSON
 
@@ -618,6 +619,21 @@ func backArrowPoint(_ hits: [TextHit]) -> CGPoint {
     return CGPoint(x: 0.055, y: 0.855)
 }
 
+/// Soundmap's error popup ("There was an issue …") sits on screen until its button is pressed, which would
+/// stall a run for good. Returns the button to press: "Understood" whenever it shows, or for an error message
+/// with another wording, its OK / Got it / Close / Try again button.
+func issuePopupButton(_ hits: [TextHit]) -> TextHit? {
+    if let b = hits.first(where: { squash($0.text) == "understood" && $0.box.midY > 0.1 && $0.box.midY < 0.9 }) { return b }
+    let issue = hits.contains { h in
+        let q = squash(h.text)
+        return q.contains("therewasanissue") || q.contains("therewasaproblem") || q.contains("somethingwentwrong")
+            || q.contains("anerroroccurred") || q.contains("pleasetryagain") || q.contains("therewasanerror")
+    }
+    guard issue else { return nil }
+    return hits.filter { ["ok", "okay", "gotit", "close", "dismiss", "tryagain", "retry", "continue"].contains(squash($0.text))
+        && $0.box.midY > 0.1 && $0.box.midY < 0.9 }.min { $0.box.midY < $1.box.midY }
+}
+
 /// Pages the bot should never stay on: the "add a new artist" picker and your own offers list (Yours).
 func strayPage(_ hits: [TextHit]) -> String? {
     if hits.contains(where: { $0.low.contains("search for artists") || $0.low.contains("favourite artists") || $0.low.contains("favorite artists") }) {
@@ -688,7 +704,13 @@ struct TradeView {
         if myTip { return "it asks you to add coins" }
         if let k = mine.first(where: kept) { return "you'd give away a \(k) (never-trade rarity)" }
         if mine.count > theirs.count { return "you'd give \(mine.count) songs for \(theirs.count)" }
-        let m = mine.map(rank).sorted(by: >), t = theirs.map(rank).sorted(by: >)
+        // A shiny is worth far more than a normal song: their shiny counts as at least the "Shiny" rank
+        // (above every normal Common, Uncommon and Rare). Epic, Lyrics and the other special rarities rank higher still.
+        let shinyRank = cats.rarities.firstIndex { $0.name == "Shiny" } ?? 3
+        let theirRanks = theirs.enumerated().map { i, r in
+            i < theirShiny.count && theirShiny[i] == .shiny ? max(rank(r), shinyRank) : rank(r)
+        }
+        let m = mine.map(rank).sorted(by: >), t = theirRanks.sorted(by: >)
         for (i, x) in m.enumerated() where t[i] < x {
             return "you'd give a \(cats.rarities[x].name) for a \(cats.rarities[t[i]].name)"
         }
@@ -1152,6 +1174,104 @@ enum Phase: Equatable {
 
 enum CooldownSource: String, CaseIterable { case game = "Game hourglass (read from screen)", counters = "My Epic / Lyrics counters" }
 
+// MARK: - Keyboard shortcuts
+
+/// What a keyboard shortcut can do. They work from any app, like Esc always has.
+enum HotkeyAction: String, CaseIterable, Identifiable, Codable {
+    case pause, stop, startQuests, startDrops, checkInbox, postOffers
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .pause: return "Pause or resume"
+        case .stop: return "Stop"
+        case .startQuests: return "Start quests"
+        case .startDrops: return "Start drops"
+        case .checkInbox: return "Check the inbox now"
+        case .postOffers: return "Post offers now"
+        }
+    }
+    var detail: String {
+        switch self {
+        case .pause: return "Holds the run where it is. Nothing is reset."
+        case .stop: return "Ends the run."
+        case .startQuests, .startDrops: return "Only while stopped."
+        case .checkInbox, .postOffers: return "While questing. Runs after the current quest."
+        }
+    }
+    static let defaults: [HotkeyAction: Shortcut] = [
+        .pause: Shortcut(keyCode: 25, mods: NSEvent.ModifierFlags.command.rawValue, key: "9"),
+        .stop: Shortcut(keyCode: 53, mods: 0, key: "Esc"),
+    ]
+}
+
+struct Shortcut: Codable, Equatable {
+    var keyCode: UInt32
+    var mods: UInt          // NSEvent modifier flags: command, option, control and shift only
+    var key: String         // how the key is shown, e.g. "9" or "Esc"
+
+    init(keyCode: UInt32, mods: UInt, key: String) { self.keyCode = keyCode; self.mods = mods; self.key = key }
+    init(event: NSEvent) {
+        keyCode = UInt32(event.keyCode)
+        mods = event.modifierFlags.intersection([.command, .option, .control, .shift]).rawValue
+        key = Shortcut.names[event.keyCode] ?? (event.charactersIgnoringModifiers ?? "?").uppercased()
+    }
+    static let names: [UInt16: String] = [53: "Esc", 49: "Space", 36: "Return", 48: "Tab", 51: "Delete",
+        123: "←", 124: "→", 125: "↓", 126: "↑", 122: "F1", 120: "F2", 99: "F3", 118: "F4", 96: "F5", 97: "F6",
+        98: "F7", 100: "F8", 101: "F9", 109: "F10", 103: "F11", 111: "F12"]
+    var flags: NSEvent.ModifierFlags { NSEvent.ModifierFlags(rawValue: mods) }
+    var label: String {
+        (flags.contains(.control) ? "⌃" : "") + (flags.contains(.option) ? "⌥" : "")
+            + (flags.contains(.shift) ? "⇧" : "") + (flags.contains(.command) ? "⌘" : "") + key
+    }
+    var carbonMods: UInt32 {
+        (flags.contains(.command) ? UInt32(cmdKey) : 0) | (flags.contains(.option) ? UInt32(optionKey) : 0)
+            | (flags.contains(.control) ? UInt32(controlKey) : 0) | (flags.contains(.shift) ? UInt32(shiftKey) : 0)
+    }
+    /// A plain letter or number on its own would block typing everywhere, so it needs ⌘, ⌥ or ⌃.
+    var needsModifier: Bool {
+        !flags.contains(.command) && !flags.contains(.option) && !flags.contains(.control)
+            && keyCode != 53 && !(Shortcut.names[UInt16(keyCode)]?.hasPrefix("F") ?? false)
+    }
+}
+
+/// System-wide shortcuts (Carbon hot keys: they work while another app is in front, and the key press
+/// goes to Soundmap Stat Tools instead of that app).
+final class Hotkeys {
+    static let shared = Hotkeys()
+    var onFire: ((HotkeyAction) -> Void)?
+    private(set) var failed: Set<HotkeyAction> = []
+    private var refs: [EventHotKeyRef] = []
+    private var installed = false
+
+    func register(_ map: [HotkeyAction: Shortcut], when active: (HotkeyAction) -> Bool) {
+        if !installed {
+            installed = true
+            var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+            InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
+                var id = EventHotKeyID()
+                GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                                  nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
+                let all = HotkeyAction.allCases
+                if Int(id.id) < all.count { let a = all[Int(id.id)]; DispatchQueue.main.async { Hotkeys.shared.onFire?(a) } }
+                return noErr
+            }, 1, &spec, nil, nil)
+        }
+        unregisterAll()
+        for (i, a) in HotkeyAction.allCases.enumerated() {
+            guard let sc = map[a], active(a) else { continue }
+            var ref: EventHotKeyRef?
+            let status = RegisterEventHotKey(sc.keyCode, sc.carbonMods, EventHotKeyID(signature: OSType(0x534D_5454), id: UInt32(i)),
+                                             GetApplicationEventTarget(), 0, &ref)
+            if status == noErr, let ref { refs.append(ref) } else { failed.insert(a) }
+        }
+    }
+
+    func unregisterAll() {
+        for r in refs { UnregisterEventHotKey(r) }
+        refs = []; failed = []
+    }
+}
+
 @MainActor
 final class Engine: ObservableObject {
     @Published var cats = Categories.load()
@@ -1220,7 +1340,10 @@ final class Engine: ObservableObject {
     @Published var axOK = AXIsProcessTrusted()
 
     private var task: Task<Void, Never>?
-    private var escMonitor: Any?
+    @Published var paused = false
+    private var pausedAt: Date?
+    private var forceInbox = false, forceMarket = false
+    @Published var shortcuts: [HotkeyAction: Shortcut] = Engine.loadShortcuts()
     private var balanceBeforeOpen: Int?
     private var pendingPrice: Int?
     private var openCharged = false               // the balance dropped after tapping Open: never tap it again for this drop
@@ -1515,6 +1638,7 @@ final class Engine: ObservableObject {
 
     var phaseText: String {
         guard running else { return "Stopped" }
+        if paused { return "Paused\(shortcuts[.pause].map { " — \($0.label) to resume" } ?? "")" }
         if mode == .quests { return questStatus }
         switch phase {
         case .searching: return sellDuringCooldown && onCooldown ? "Looking for a drop · cooldown: selling all" : "Looking for a drop…"
@@ -1751,13 +1875,14 @@ final class Engine: ObservableObject {
         sellJob = nil; pickedRows = []
         questStatus = "Starting…"
         runStartedAt = Date()
-        note("Started \(mode == .quests ? "quests" : "drops"). Press Esc anywhere to stop.")
+        paused = false; pausedAt = nil; forceInbox = false; forceMarket = false
+        let keys = [shortcuts[.stop].map { "\($0.label) to stop" }, shortcuts[.pause].map { "\($0.label) to pause" }].compactMap { $0 }
+        note("Started \(mode == .quests ? "quests" : "drops").\(keys.isEmpty ? "" : " Press " + keys.joined(separator: ", ") + " from any app.")")
         publishWidget(force: true)
-        escMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in
-            if e.keyCode == 53 { Task { @MainActor in self?.stop("Stopped (Esc).") } }
-        }
+        refreshHotkeys()
         task = Task { [weak self] in
             while let self, !Task.isCancelled, self.running {
+                if self.paused { try? await Task.sleep(for: .milliseconds(200)); continue }
                 if self.mode == .quests { await self.questTick() } else { await self.tick() }
                 await self.promoTick()
                 // Mid-sequence: poll quickly. Waiting for drops: use the user's interval.
@@ -1772,11 +1897,85 @@ final class Engine: ObservableObject {
         running = false
         phase = .searching
         task?.cancel(); task = nil
-        if let m = escMonitor { NSEvent.removeMonitor(m); escMonitor = nil }
+        paused = false; pausedAt = nil
+        refreshHotkeys()
         Task { await feed.stop() }
         note(why)
         publishWidget(force: true)
-        if why != "Stopped." && why != "Stopped (Esc)." { notify(.stopped, "Soundmap Stat Tools stopped", why) }
+        if why != "Stopped." && !why.hasPrefix("Stopped (") { notify(.stopped, "Soundmap Stat Tools stopped", why) }
+    }
+
+    // MARK: Pause and shortcuts
+
+    /// Pausing holds the run where it is: nothing is reset and it carries on from the same step.
+    func togglePause() {
+        guard running else { return }
+        if paused { resume(); return }
+        paused = true; pausedAt = Date()
+        note("⏸ Paused\(shortcuts[.pause].map { " — press \($0.label) again to resume" } ?? "")")
+        publishWidget(force: true)
+    }
+
+    func resume() {
+        guard paused else { return }
+        let away = Int(Date().timeIntervalSince(pausedAt ?? Date()))
+        paused = false; pausedAt = nil
+        // These timers measure how long a screen has been up: don't let the pause look like the game being stuck.
+        unknownSince = nil; unstableSince = nil; lastQuickKey = ""
+        note("▶︎ Resumed after \(away >= 60 ? "\(away / 60) min \(away % 60) s" : "\(away) s")")
+        publishWidget(force: true)
+    }
+
+    static func loadShortcuts() -> [HotkeyAction: Shortcut] {
+        guard let d = Store.d.data(forKey: "shortcuts"),
+              let m = try? JSONDecoder().decode([String: Shortcut].self, from: d) else { return HotkeyAction.defaults }
+        var out: [HotkeyAction: Shortcut] = [:]
+        for (k, v) in m { if let a = HotkeyAction(rawValue: k) { out[a] = v } }
+        return out
+    }
+
+    func setShortcut(_ sc: Shortcut?, for a: HotkeyAction) {
+        // One shortcut, one action: take it off any other action first.
+        if let sc { for (other, v) in shortcuts where other != a && v.keyCode == sc.keyCode && v.mods == sc.mods { shortcuts[other] = nil } }
+        shortcuts[a] = sc
+        saveShortcuts()
+    }
+
+    func resetShortcuts() { shortcuts = HotkeyAction.defaults; saveShortcuts() }
+
+    private func saveShortcuts() {
+        let m = Dictionary(uniqueKeysWithValues: shortcuts.map { ($0.key.rawValue, $0.value) })
+        if let d = try? JSONEncoder().encode(m) { Store.d.set(d, forKey: "shortcuts") }
+        refreshHotkeys()
+    }
+
+    /// Registers only the shortcuts that do something right now, so Esc and ⌘9 still reach other apps while stopped.
+    func refreshHotkeys() {
+        Hotkeys.shared.onFire = { [weak self] a in Task { @MainActor in self?.hotkey(a) } }
+        let running = self.running, mode = self.mode
+        Hotkeys.shared.register(shortcuts) { a in
+            switch a {
+            case .pause, .stop: return running
+            case .startQuests, .startDrops: return !running
+            case .checkInbox, .postOffers: return running && mode == .quests
+            }
+        }
+        objectWillChange.send()
+    }
+
+    private func hotkey(_ a: HotkeyAction) {
+        switch a {
+        case .pause: togglePause()
+        case .stop: stop("Stopped (\(shortcuts[.stop]?.label ?? "shortcut")).")
+        case .startQuests: guard !running else { return }; mode = .quests; start()
+        case .startDrops: guard !running else { return }; mode = .drops; start()
+        case .checkInbox:
+            guard running, mode == .quests else { return }
+            forceInbox = true; nextInbox = Date(); note("Inbox check requested — it runs after the current quest.")
+        case .postOffers:
+            guard running, mode == .quests else { return }
+            forceMarket = true; nextList = Date(); note("Posting offers requested — it runs after the current quest.")
+        }
     }
 
     // MARK: Window capture
@@ -1861,6 +2060,19 @@ final class Engine: ObservableObject {
             try? await Task.sleep(for: .milliseconds(150))
         }
         click(at: p)
+    }
+
+    private var lastIssueTapAt = Date.distantPast
+    /// Presses the button on Soundmap's "There was an issue" popup. True when one was on screen.
+    private func handleIssuePopup(_ hits: [TextHit], _ win: SCWindow) async -> Bool {
+        guard let b = issuePopupButton(hits) else { return false }
+        if Date().timeIntervalSince(lastIssueTapAt) < 1.2 { return true }
+        lastIssueTapAt = Date()
+        let msg = hits.first { squash($0.text).contains("therewas") || squash($0.text).contains("wentwrong") }?.text ?? "an error popup"
+        note("⚠︎ Soundmap showed “\(msg)” — pressing \(b.text)")
+        unknownSince = nil
+        await press(b, in: win)
+        return true
     }
 
     /// Called when a button needed a retry: background clicks may not be reaching the game.
@@ -1969,6 +2181,7 @@ final class Engine: ObservableObject {
         }
 
         let now = Date()
+        if await handleIssuePopup(s.hits, win) { return }
         switch phase {
 
         case .searching:
@@ -2072,7 +2285,10 @@ final class Engine: ObservableObject {
         var kept = isKept(r)
         if let img = lastFrame?.0, let chip = s.rarityHit {
             let sc = shinyCheck(chip, in: img)
-            if sc == .shiny { rememberShiny(s.title, where: "drop") }
+            if sc == .shiny {
+                rememberShiny(s.title, where: "drop")
+                notify(.rare, "✨ Shiny pulled!", "\(s.title ?? "?") — \(s.artist ?? "?")")
+            }
             if sc != .normal { kept = true }
         }
         if isShinyKnown(s.title) { kept = true }
@@ -2143,6 +2359,8 @@ extension Engine {
 
         unstableSince = nil
 
+        if await handleIssuePopup(hits, win) { return }
+
         var moved: Bool?
         if let sc = scrollCheck { moved = checkScroll(before: sc, after: hits); scrollCheck = nil }
 
@@ -2179,7 +2397,10 @@ extension Engine {
                 let artistForShot = currentQuest?.artist
                 let claiming: Bool = { switch qphase { case .confirming, .afterMerge: return currentQuest != nil; default: return false } }()
                 let cardShiny: ShinyCheck = s.rarityHit.map { shinyCheck($0, in: img) } ?? .unsure
-                if cardShiny == .shiny { rememberShiny(s.title, where: "quest reward"); note("✨ Shiny reward: \(s.title ?? "?") — keeping it") }
+                if cardShiny == .shiny {
+                    rememberShiny(s.title, where: "quest reward"); note("✨ Shiny reward: \(s.title ?? "?") — keeping it")
+                    notify(.rare, "✨ Shiny received!", "\(s.title ?? "?") — \(s.artist ?? "?")")
+                }
                 if claiming, sellNearTier, let more = currentQuest?.moreToTier, (1...2).contains(more),
                    let r = s.rarity, !isKept(r), cardShiny == .normal, !isShinyKnown(s.title), let sb = s.sellButton {
                     let v = s.sellValue ?? 0
@@ -2533,11 +2754,14 @@ extension Engine {
     private func pickGoal(_ now: Date) {
         guard currentQuest == nil, offerStage == 0, goal == .quests else { return }
         // Only the Dashboard controls decide when: "Check inbox every N min" and "Post offers every N min".
-        let inboxDue = inboxOn && now >= nextInbox
-        let marketDue = listOn && now >= nextList
+        // A shortcut can ask for one visit now, even when that control is off.
+        let inboxDue = (inboxOn || forceInbox) && now >= nextInbox
+        let marketDue = (listOn || forceMarket) && now >= nextList
         if inboxDue && marketDue { goal = nextList <= nextInbox ? .market : .inbox }   // whichever has waited longer
         else if marketDue { goal = .market }
         else if inboxDue { goal = .inbox }
+        if goal == .inbox { forceInbox = false }
+        if goal == .market { forceMarket = false }
     }
 
     private func finishGoal(_ now: Date) {
@@ -3523,6 +3747,7 @@ enum Theme {
     static let hairline = Color.white.opacity(0.09)
     static let accent = Color(nsColor: NSColor(hex: 0x5BD16E))
     static let stop = Color(nsColor: NSColor(hex: 0xF0574F))
+    static let pause = Color(nsColor: NSColor(hex: 0xF5C542))
 
     static func display(_ size: CGFloat) -> Font { .system(size: size, weight: .heavy, design: .rounded) }
     static let heading = Font.system(size: 17, weight: .bold, design: .rounded)
@@ -3662,8 +3887,59 @@ struct ChipToggleStyle: ToggleStyle {
 }
 
 enum SettingsCategory: String, CaseIterable, Identifiable {
-    case quests = "Quests", trading = "Trading", drops = "Drops", selling = "Selling", alerts = "Alerts", advanced = "Advanced"
+    case quests = "Quests", trading = "Trading", drops = "Drops", selling = "Selling", alerts = "Alerts", shortcuts = "Shortcuts", advanced = "Advanced"
     var id: String { rawValue }
+}
+
+/// One action's shortcut: click it, then press the keys. ⌫ clears it.
+struct ShortcutRow: View {
+    @ObservedObject var e: Engine
+    let action: HotkeyAction
+    @State private var recording = false
+    @State private var monitor: Any?
+    @State private var hint: String?
+
+    var body: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(action.title)
+                Text(hint ?? action.detail).font(.caption).foregroundStyle(hint == nil ? Theme.muted : Theme.pause)
+            }
+            Spacer()
+            if Hotkeys.shared.failed.contains(action) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    .help("Another app already uses this shortcut. Pick a different one.")
+            }
+            Button(recording ? "Press keys…" : (e.shortcuts[action]?.label ?? "Not set")) {
+                recording ? finish() : begin()
+            }
+            .buttonStyle(PillButtonStyle(fill: recording ? Theme.pause : Color.white.opacity(0.12), ink: recording ? .black : Theme.ink))
+            if e.shortcuts[action] != nil && !recording {
+                Button { e.setShortcut(nil, for: action) } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain).foregroundStyle(Theme.muted).help("Remove this shortcut")
+            }
+        }
+        .onDisappear { finish() }
+    }
+
+    private func begin() {
+        recording = true; hint = nil
+        Hotkeys.shared.unregisterAll()          // so the keys already in use can be pressed and recorded
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { ev in
+            if ev.keyCode == 51 && ev.modifierFlags.intersection([.command, .option, .control]).isEmpty {
+                e.setShortcut(nil, for: action); finish(); return nil                     // Delete clears it
+            }
+            let sc = Shortcut(event: ev)
+            if sc.needsModifier { hint = "Add ⌘, ⌥ or ⌃ — a plain key would stop it typing in other apps."; return nil }
+            e.setShortcut(sc, for: action); finish(); return nil
+        }
+    }
+
+    private func finish() {
+        recording = false
+        if let m = monitor { NSEvent.removeMonitor(m); monitor = nil }
+        e.refreshHotkeys()
+    }
 }
 
 /// Every quest reward picture, newest first, with delete.
@@ -3837,15 +4113,16 @@ struct StatTile: View {
 /// Pulsing dot for "running".
 struct StatusDot: View {
     let on: Bool
+    var paused = false
     @State private var pulse = false
     var body: some View {
         ZStack {
-            if on {
+            if on && !paused {
                 Circle().fill(Color.green.opacity(0.35)).frame(width: 16, height: 16)
                     .scaleEffect(pulse ? 1.4 : 0.8).opacity(pulse ? 0 : 1)
                     .animation(.easeOut(duration: 1.2).repeatForever(autoreverses: false), value: pulse)
             }
-            Circle().fill(on ? Color.green : Color.secondary).frame(width: 9, height: 9)
+            Circle().fill(paused ? Theme.pause : on ? Color.green : Color.secondary).frame(width: 9, height: 9)
         }
         .frame(width: 16, height: 16)
         .onAppear { pulse = true }
@@ -3922,7 +4199,7 @@ struct ContentView: View {
                     Button { e.toggle() } label: {
                         Label(e.running ? "Stop" : "Start", systemImage: e.running ? "stop.fill" : "play.fill")
                     }
-                    .help(e.running ? "Stop (Esc)" : "Start")
+                    .help(e.running ? "Stop\(e.shortcuts[.stop].map { " (\($0.label))" } ?? "")" : "Start")
                 }
             }
         }
@@ -3936,7 +4213,7 @@ struct ContentView: View {
             if !(e.screenOK && e.axOK) { e.refreshPermissions() }
             e.pruneRewards()
         }
-        .onAppear { e.publishWidget(force: true); e.checkNotifyPermission() }
+        .onAppear { e.publishWidget(force: true); e.checkNotifyPermission(); e.refreshHotkeys() }
     }
 
     // MARK: sidebar footer (account)
@@ -4134,10 +4411,10 @@ struct ContentView: View {
     /// Status on the left, mode and the one primary action on the right. No card around it.
     var header: some View {
         HStack(alignment: .center, spacing: 14) {
-            StatusDot(on: e.running)
+            StatusDot(on: e.running, paused: e.paused)
             VStack(alignment: .leading, spacing: 3) {
-                Text(e.running ? "Running" : "Stopped")
-                    .font(Theme.display(26)).foregroundStyle(Theme.ink).lineLimit(1).fixedSize()
+                Text(e.paused ? "Paused" : e.running ? "Running" : "Stopped")
+                    .font(Theme.display(26)).foregroundStyle(e.paused ? Theme.pause : Theme.ink).lineLimit(1).fixedSize()
                 Text(e.running ? e.phaseText : "\(e.mode.rawValue) mode, ready to start")
                     .font(.callout).foregroundStyle(Theme.muted).lineLimit(1)
             }
@@ -4147,6 +4424,11 @@ struct ContentView: View {
                 .disabled(e.running).opacity(e.running ? 0.6 : 1)
             if e.mode == .drops {
                 Button("Test scan") { e.testScan() }.buttonStyle(PillButtonStyle(fill: Color.white.opacity(0.12), ink: Theme.ink)).disabled(e.running)
+            }
+            if e.running {
+                Button(e.paused ? "Resume" : "Pause") { e.togglePause() }
+                    .buttonStyle(PillButtonStyle(fill: e.paused ? Theme.accent : Theme.pause, ink: .black))
+                    .help(e.shortcuts[.pause].map { "Pause or resume (\($0.label))" } ?? "Pause or resume")
             }
             Button(e.running ? "Stop" : "Start") { e.toggle() }
                 .buttonStyle(PillButtonStyle(fill: e.running ? Theme.stop : Theme.accent, ink: e.running ? .white : .black))
@@ -4645,6 +4927,17 @@ struct ContentView: View {
 
     var settingsForm: some View {
         Form {
+            if show("shortcuts keyboard hotkeys command key pause resume stop start quests drops inbox offers esc", .shortcuts) {
+                Section {
+                    ForEach(HotkeyAction.allCases) { a in ShortcutRow(e: e, action: a) }
+                    HStack {
+                        Text("Shortcuts work from any app. Pausing holds the run where it is; Stop ends it.")
+                            .font(.caption).subtle()
+                        Spacer()
+                        Button("Reset to defaults") { e.resetShortcuts() }
+                    }
+                } header: { Text("Keyboard shortcuts") }
+            }
             if show("game window read from soundmap iphone mirroring drops check every seconds live screen feed background click mouse", .advanced) {
                 Section("Game window") {
                     Picker("Read from", selection: $e.targetApp) {
@@ -4928,7 +5221,7 @@ let soundmapGuide: [GuideSection] = [
         ("Setup", "Open Soundmap through iPhone Mirroring and keep its window visible. In Settings → Game window, choose iPhone Mirroring."),
         ("Permissions", "Soundmap Stat Tools needs Screen Recording and Accessibility. If the banner appears, grant both and relaunch."),
         ("Starting", "Choose a mode and press Start. You can start from the map, the quest list or any quest page — the bot works out where it is."),
-        ("Stopping", "Press Stop or Esc anywhere. Settings can be changed while it runs."),
+        ("Stopping and pausing", "Press Stop or Esc anywhere to end a run, or Pause (⌘9) to hold it where it is and carry on later. Change the shortcuts in Settings → Shortcuts. Settings can be changed while it runs."),
     ]),
     GuideSection(title: "Modes", icon: "switch.2", color: .blue, items: [
         ("Quests", "Claims finished quests, completes merge quests, checks the inbox for trades and posts offers on a schedule."),

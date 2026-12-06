@@ -10,7 +10,9 @@ A Mac app that plays the quest grind in **Soundmap** for you. It reads the game 
 
 - **Quests:** opens each merge quest, adds songs the game already lists for it (commons first), unlocks it, opens the reward drop and collects the song. It claims finished (✓) quests as it comes across them, and does the cheapest quests first.
 - **Memory:** remembers which quests it couldn't do and why, then re-tries them when a new song arrives or after a few minutes.
-- **Trades:** accepts fair trade offers in your inbox (same number of songs, same-or-better rarity, 2-for-1 in your favour) and declines unfair ones.
+- **Trades:** accepts fair trade offers in your inbox (same number of songs, same-or-better rarity, 2-for-1 in your favour) and declines unfair ones. A shiny counts as worth more than any normal Common, Uncommon or Rare, and Epic, Lyrics and the other special rarities rank above those.
+- **Valuable songs:** spots shinies by their glow, and Epic, Lyrics, Radiant, Moment and Exclusive by name. It never trades, merges, posts or sells them, and notifies you when you get one.
+- **Error popups:** presses **Understood** when Soundmap shows “There was an issue”, so a run doesn't stall.
 - **Market offers:** posts Common/Uncommon songs on a schedule you choose.
 - **Trader+ (Super Trader Boost):** re-rolls quests until they become “Trade with ≤ N people”, using Soundmap's unlimited re-roll popup.
 - **Drops mode:** opens map drops within a coin budget and the rarities you choose.
@@ -47,7 +49,7 @@ A Mac app that plays the quest grind in **Soundmap** for you. It reads the game 
 3. Open it. The app isn't notarized by Apple, so macOS blocks it the first time. Go to **System Settings → Privacy & Security**, scroll down, and click **Open Anyway**.
 4. Give it the two permissions it asks for:
    - **Screen Recording:** so it can see the game window. It only captures that window.
-   - **Accessibility:** so it can tap and scroll in the game, and so Esc stops it from anywhere.
+   - **Accessibility:** so it can tap and scroll in the game, and so its keyboard shortcuts (Esc to stop, ⌘9 to pause) work from any app.
 5. In **Settings → Advanced → Game window**, choose **iPhone Mirroring** if that's how you play.
 
 ### If the permissions are on but the app still asks
@@ -60,7 +62,7 @@ A Mac app that plays the quest grind in **Soundmap** for you. It reads the game 
 
 1. Open Soundmap on the map screen.
 2. Choose **Quests** or **Drops** and press **Start**.
-3. Press **Esc** anywhere to stop.
+3. Press **Esc** anywhere to stop, or **⌘9** to pause and resume. A paused run turns yellow and carries on from the same step. Change the shortcuts, or add ones for starting a mode, checking the inbox or posting offers, in **Settings → Shortcuts**.
 
 Check the **Settings** tab before your first run. Selling, trading, market offers and Trader+ each have their own switch.
 
@@ -78,6 +80,7 @@ cd soundmap-stat-tools
 - **Team ID:** read from the certificate automatically. Set `TEAM_ID=XXXXXXXXXX ./build.sh` to choose a different one.
 - **No certificate:** the app is signed ad hoc and the widget is left out.
 - **Release files:** `./build.sh --release` makes the disk image and the zip for a GitHub release in `dist/`. Finder lays out the disk image window, so macOS may ask once to let your terminal control Finder.
+- **Release signing:** run `tools/make_release_cert.sh` once. It adds a self-signed "Soundmap Stat Tools Release" certificate to your login keychain, and release builds are signed with it. Because that signature stays the same, people keep their permissions when they update. Back the certificate up from Keychain Access: a new one means everyone allows the permissions once more.
 
 ## Known limits
 

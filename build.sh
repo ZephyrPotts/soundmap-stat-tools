@@ -8,6 +8,10 @@
 # Signing: if an "Apple Development" or "Developer ID" certificate is in your keychain, the app is signed with it
 # and the desktop widget is included (the widget needs a real certificate). Your team ID is read from the
 # certificate; set TEAM_ID=XXXXXXXXXX to override. Without a certificate the app is signed ad hoc, without the widget.
+#
+# Release builds are signed with the self-signed "Soundmap Stat Tools Release" certificate when it's in your
+# keychain (make it once with tools/make_release_cert.sh). Its signature stays the same from one release to the
+# next, so people keep their Screen Recording and Accessibility permissions when they update. Without it: ad hoc.
 set -e
 cd "$(dirname "$0")"
 APP="Soundmap Stat Tools.app"
@@ -26,6 +30,12 @@ if [[ -n "$IDENTITY" && -z "$TEAM_ID" ]]; then
 fi
 APP_GROUP=""
 [[ -n "$IDENTITY" && -n "$TEAM_ID" ]] && APP_GROUP="$TEAM_ID.soundmaptools"
+
+RELEASE_CERT="Soundmap Stat Tools Release"
+RELEASE_ID=""
+if [[ $RELEASE == 1 ]]; then
+  RELEASE_ID=$(security find-identity -p codesigning 2>/dev/null | grep -F "\"$RELEASE_CERT\"" | awk '{print $2; exit}')
+fi
 
 rm -rf "$APP" build
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" build
@@ -75,9 +85,13 @@ if [[ -n "$APP_GROUP" ]]; then
   codesign --force --sign "$IDENTITY" --entitlements build/widget.entitlements "$WEXT"
   codesign --force --sign "$IDENTITY" --entitlements build/app.entitlements "$APP"
   echo "Built $PWD/$APP $VERSION ($BUILD) — signed by $IDENTITY, widget included"
+elif [[ -n "$RELEASE_ID" ]]; then
+  codesign --force --sign "$RELEASE_ID" "$APP"
+  echo "Built $PWD/$APP $VERSION ($BUILD) — signed with \"$RELEASE_CERT\", no widget"
 else
   codesign --force --sign - "$APP"
   echo "Built $PWD/$APP $VERSION ($BUILD) — signed ad hoc, no widget"
+  [[ $RELEASE == 1 ]] && echo "Note: run tools/make_release_cert.sh once so updates keep their permissions."
 fi
 
 if [[ "$1" == "--install" ]]; then
