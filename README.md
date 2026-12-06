@@ -50,6 +50,12 @@ A Mac app that plays the quest grind in **Soundmap** for you. It reads the game 
    - **Accessibility:** so it can tap and scroll in the game, and so Esc stops it from anywhere.
 5. In **Settings → Advanced → Game window**, choose **iPhone Mirroring** if that's how you play.
 
+### If the permissions are on but the app still asks
+
+- **Opened from Downloads:** macOS won't keep permissions for an app opened straight from Downloads. Move it to Applications and open it from there.
+- **After an update:** macOS remembers permissions per copy of the app, so the switch you see in System Settings can belong to the old version. Press **Reset and ask again** in the app's banner, switch both permissions on again, then press **Relaunch**.
+- **By hand:** in **System Settings → Privacy & Security**, select Soundmap Stat Tools under **Screen Recording** and **Accessibility**, remove it with **–**, then open the app again.
+
 ## Use
 
 1. Open Soundmap on the map screen.

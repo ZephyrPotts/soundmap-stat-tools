@@ -1664,6 +1664,29 @@ final class Engine: ObservableObject {
         refreshPermissions()
     }
 
+    /// True when macOS is running this copy from a hidden temporary folder, because it was opened straight
+    /// from Downloads. Permissions given to that copy don't stick: it has to be moved to Applications.
+    var runningFromDownloads: Bool { Bundle.main.bundlePath.contains("/AppTranslocation/") }
+
+    /// For when the switches in System Settings are on but macOS still says no. macOS tracks these permissions
+    /// by the app's signature, so after an update (or switching between a downloaded and a self-built copy)
+    /// the switch it shows can belong to the old copy. This clears this app's own entries and asks again.
+    func resetPermissions() {
+        let id = Bundle.main.bundleIdentifier ?? "local.soundmaptools"
+        for service in ["ScreenCapture", "Accessibility"] {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+            p.arguments = ["reset", service, id]
+            try? p.run(); p.waitUntilExit()
+        }
+        note("Reset Screen Recording and Accessibility for this app — switch them on again in Settings, then press Relaunch.")
+        CGRequestScreenCaptureAccess()
+        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(opts)
+        openSettings("Privacy_ScreenCapture")
+        refreshPermissions()
+    }
+
     func openSettings(_ pane: String) {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)")!)
     }
@@ -4132,12 +4155,25 @@ struct ContentView: View {
     }
 
     var permissionBanner: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-            Text("Screen Recording and Accessibility need to be allowed for Soundmap Stat Tools.")
-            Spacer()
-            Button("Open Settings") { e.requestPermissions() }
-            Button("Relaunch") { e.relaunch() }
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                Text("Screen Recording and Accessibility need to be allowed for Soundmap Stat Tools.")
+                Spacer()
+                Button("Open Settings") { e.requestPermissions() }
+                Button("Relaunch") { e.relaunch() }
+            }
+            if e.runningFromDownloads {
+                Text("This copy is running from Downloads, so macOS won't keep its permissions. Quit it, move Soundmap Stat Tools to your Applications folder, and open it from there.")
+                    .font(.callout).foregroundStyle(.orange)
+            } else {
+                HStack(spacing: 12) {
+                    Text("Already switched on in Settings? macOS may be remembering an older copy of the app.")
+                        .font(.callout).foregroundStyle(Theme.muted)
+                    Spacer()
+                    Button("Reset and ask again") { e.resetPermissions() }
+                }
+            }
         }
         .padding(14)
         .surface()
