@@ -619,19 +619,139 @@ func backArrowPoint(_ hits: [TextHit]) -> CGPoint {
     return CGPoint(x: 0.055, y: 0.855)
 }
 
-/// Soundmap's error popup ("There was an issue …") sits on screen until its button is pressed, which would
-/// stall a run for good. Returns the button to press: "Understood" whenever it shows, or for an error message
-/// with another wording, its OK / Got it / Close / Try again button.
-func issuePopupButton(_ hits: [TextHit]) -> TextHit? {
-    if let b = hits.first(where: { squash($0.text) == "understood" && $0.box.midY > 0.1 && $0.box.midY < 0.9 }) { return b }
-    let issue = hits.contains { h in
+// MARK: - Popup knowledge
+
+/// What a popup is about, worked out from its words.
+enum PopupKind: String {
+    case network = "connection problem", maintenance = "server maintenance", update = "update request",
+         signIn = "sign-in request", rateApp = "rating request", notEnough = "not enough coins", issue = "error"
+}
+
+struct PopupDecision {
+    let kind: PopupKind
+    let button: TextHit?        // nil: no button the bot may safely press
+    let message: String
+    var hasButtons = true       // false: nothing under the message looks like a button, so it may just be words on a screen
+}
+
+/// What the bot knows about Soundmap's (and iOS's) popups: how to recognise one, which button only closes it,
+/// and which buttons it must never press. A popup it doesn't recognise is left alone, never pressed blindly.
+enum PopupKnowledge {
+    /// Phrases (letters and digits only, lower case) by what they mean. More specific kinds come first.
+    static let phrases: [(PopupKind, [String])] = [
+        (.network, ["networkrequestfailed", "networkerror", "networkconnection", "nointernet", "nointernetconnection",
+                    "noconnection", "connectionlost", "connectionfailed", "connectionerror", "lostconnection",
+                    "youreoffline", "youareoffline", "appearstobeoffline", "requesttimedout", "timedout",
+                    "couldnotconnect", "couldntconnect", "unabletoconnect", "checkyourconnection", "checkyourinternet",
+                    "servernotresponding", "serverisnotresponding", "servererror", "toomanyrequests", "ratelimit",
+                    "requestfailed", "failedtofetch", "failedtoload", "couldntload", "couldnotload", "unabletoload",
+                    "badgateway", "gatewaytimeout"]),
+        (.maintenance, ["maintenance", "serverdown", "serversaredown", "temporarilyunavailable", "serviceunavailable",
+                        "underconstruction", "comebacklater"]),
+        (.update, ["updaterequired", "newversion", "pleaseupdate", "updateavailable", "updatetheapp", "updatesoundmap",
+                   "outdatedversion", "versionisnolongersupported"]),
+        (.signIn, ["sessionexpired", "pleaselogin", "pleasesignin", "loggedout", "signedout", "signinagain",
+                   "loginagain", "authenticationfailed", "notauthorized", "unauthorized"]),
+        (.rateApp, ["enjoyingsoundmap", "rateus", "rateourapp", "leaveareview", "writeareview", "doyouenjoy", "doyoulike"]),
+        (.notEnough, ["notenoughcoins", "notenoughdiamonds", "notenoughgems", "insufficientfunds", "insufficientcoins",
+                      "youdonthaveenough", "notenoughbalance"]),
+        (.issue, ["therewasanissue", "therewasaproblem", "therewasanerror", "somethingwentwrong", "anerroroccurred",
+                  "unexpectederror", "pleasetryagain", "tryagainlater", "unabletocomplete", "couldnotcomplete",
+                  "couldntcomplete", "limitreached", "alreadyclaimed", "requestcouldnotbe", "operationcouldnotbe"]),
+    ]
+    /// Short title words that mean an error popup when they stand on their own line ("Error", "Oops!").
+    static let titleWords = ["error", "oops", "whoops", "uhoh", "failed", "invalid", "expired", "networkerror", "connectionerror"]
+    /// Popups the quest loop already knows and handles its own way (it skips, re-reads or sells after them).
+    static let handledElsewhere = ["notrackfound", "questupdated", "changedontheserver", "questunavailable", "nolongeravailable",
+                                   "freereroll", "rerollsforall", "unlimitedreroll", "areyousure", "luckyquest"]
+    /// Buttons that only close a popup, best first. None of them spends, sells, trades or changes a setting.
+    static let safeButtons = ["understood", "ok", "okay", "gotit", "close", "dismiss", "continue", "done", "notnow",
+                              "later", "maybelater", "nothanks", "remindmelater", "skip", "tryagain", "retry", "cancel"]
+    /// Never pressed by the popup handler, whatever the popup says.
+    static let neverPress = ["buy", "purchase", "pay", "spend", "openfor", "sell", "delete", "remove", "decline",
+                             "accept", "confirm", "subscribe", "upgrade", "watch", "spin", "reroll", "unlock", "letsgo",
+                             "merge", "allow", "update", "signout", "logout", "login", "signin", "report", "block",
+                             "rate", "review", "submit", "trade", "send", "claim", "collect"]
+
+    static func isSafe(_ h: TextHit) -> Bool {
         let q = squash(h.text)
-        return q.contains("therewasanissue") || q.contains("therewasaproblem") || q.contains("somethingwentwrong")
-            || q.contains("anerroroccurred") || q.contains("pleasetryagain") || q.contains("therewasanerror")
+        return safeButtons.contains(q) && !neverPress.contains(where: { q.hasPrefix($0) })
     }
-    guard issue else { return nil }
-    return hits.filter { ["ok", "okay", "gotit", "close", "dismiss", "tryagain", "retry", "continue"].contains(squash($0.text))
-        && $0.box.midY > 0.1 && $0.box.midY < 0.9 }.min { $0.box.midY < $1.box.midY }
+
+    /// Vision skips a lone short word like "OK" when it's small on screen. Read just the strip under the
+    /// popup's message, cut out so the button's text is big enough, and map what it finds back to the screen.
+    static func buttonsBelow(_ line: TextHit, in img: CGImage) -> [TextHit] {
+        let top = line.box.minY, bottom = max(0.08, top - 0.3)
+        guard top - bottom > 0.03 else { return [] }
+        let W = CGFloat(img.width), H = CGFloat(img.height)
+        let rect = CGRect(x: 0.06 * W, y: (1 - top) * H, width: 0.88 * W, height: (top - bottom) * H).integral
+        guard let crop = img.cropping(to: rect) else { return [] }
+        // Drawn at twice the size: Vision reads a lone "OK" far more reliably when it's big.
+        let cw = crop.width * 2, ch = crop.height * 2
+        guard let ctx = CGContext(data: nil, width: cw, height: ch, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return [] }
+        ctx.interpolationQuality = .high
+        ctx.draw(crop, in: CGRect(x: 0, y: 0, width: cw, height: ch))
+        guard let big = ctx.makeImage() else { return [] }
+        let req = VNRecognizeTextRequest()
+        req.recognitionLevel = .accurate
+        req.usesLanguageCorrection = false
+        guard (try? VNImageRequestHandler(cgImage: big).perform([req])) != nil else { return [] }
+        let x0 = rect.minX / W, w = rect.width / W, y0 = 1 - rect.maxY / H, h = rect.height / H
+        return (req.results ?? []).compactMap { obs in
+            guard let t = obs.topCandidates(1).first?.string else { return nil }
+            let b = obs.boundingBox
+            return TextHit(text: t, box: CGRect(x: x0 + b.minX * w, y: y0 + b.minY * h, width: b.width * w, height: b.height * h))
+        }
+    }
+
+    static func read(_ hits: [TextHit], image: CGImage? = nil) -> PopupDecision? {
+        let mid = hits.filter { $0.box.midY > 0.1 && $0.box.midY < 0.9 }
+        // "Understood" only ever shows on Soundmap's "There was an issue" popup.
+        if let b = mid.first(where: { squash($0.text) == "understood" }) {
+            let msg = mid.filter { $0.box.midY > b.box.midY && $0.box.midY < b.box.midY + 0.3 }
+                .sorted { $0.box.midY > $1.box.midY }.map(\.text).joined(separator: " ")
+            return PopupDecision(kind: .issue, button: b, message: msg.isEmpty ? "There was an issue" : msg)
+        }
+        // Which line says what kind of popup this is?
+        var found: (PopupKind, TextHit)?
+        outer: for (kind, words) in phrases {
+            for h in mid where h.text.count <= 120 {
+                let q = squash(h.text)
+                if words.contains(where: { q.contains($0) }) { found = (kind, h); break outer }
+            }
+        }
+        if found == nil, let h = mid.first(where: { h in
+            let q = squash(h.text)
+            return h.text.count <= 24 && titleWords.contains(where: { q == $0 || (q.hasPrefix($0) && q.count <= $0.count + 4) })
+        }) { found = (.issue, h) }
+        guard let (kind, line) = found else { return nil }
+        // Part of a popup the quest loop handles itself ("Error — No track found"): leave it to that.
+        if mid.contains(where: { h in
+            let q = squash(h.text)
+            return abs(h.box.midY - line.box.midY) < 0.08 && handledElsewhere.contains { q.contains($0) }
+        }) { return nil }
+        // Its button sits below the message, within a popup's height. Prefer the earliest in safeButtons.
+        var below = mid.filter { $0.box.midY < line.box.midY - 0.01 && $0.box.midY > line.box.midY - 0.4 && isSafe($0) }
+        if below.isEmpty, let img = image {
+            below = buttonsBelow(line, in: img).filter { $0.box.midY > 0.065 && isSafe($0) }
+        }
+        let button = below.min { a, b in
+            (safeButtons.firstIndex(of: squash(a.text)) ?? 99) < (safeButtons.firstIndex(of: squash(b.text)) ?? 99)
+        }
+        // A bare title word ("Error") with no closing button under it is just a word on the screen.
+        if button == nil && !phrases.contains(where: { $0.0 == kind && $0.1.contains(where: { squash(line.text).contains($0) }) }) { return nil }
+        let text = mid.filter { $0.box.midY <= line.box.midY + 0.06 && $0.box.midY > (button?.box.midY ?? line.box.midY - 0.2) }
+            .sorted { $0.box.midY > $1.box.midY }.map(\.text).joined(separator: " ")
+        // Update and sign-in popups show their own button ("Update", "Log in"); without one it's just words on a screen.
+        let ownButton: [String] = kind == .update ? ["update", "appstore", "goto"] : kind == .signIn ? ["login", "signin", "logback"] : []
+        let looksLikeButton = button != nil || mid.contains { h in
+            let q = squash(h.text)
+            return h.box.midY < line.box.midY - 0.01 && h.box.midY > line.box.midY - 0.35 && q.count <= 14
+                && ownButton.contains { q.hasPrefix($0) }
+        }
+        return PopupDecision(kind: kind, button: button, message: text.isEmpty ? line.text : text, hasButtons: looksLikeButton)
+    }
 }
 
 /// Pages the bot should never stay on: the "add a new artist" picker and your own offers list (Yours).
@@ -785,6 +905,7 @@ struct MarketView {
 
 struct NewOfferView {
     var selected: [String] = []        // rarities already added to the offer
+    var selectedChips: [(rarity: String, y: CGFloat)] = []   // where each added song's rarity chip is (top first)
     var selectionKnown = false         // false when scrolled so the offer area isn't visible
     var rows: [SongRow] = []
     var submit: TextHit?
@@ -799,8 +920,10 @@ struct NewOfferView {
         rows = addableRows(hits, cats: cats, image: image)
         if let top = hits.first(where: { $0.low.contains("add songs to offer") })?.box.midY,
            let filtersY = hits.first(where: { $0.low == "filters" })?.box.midY {
-            selected = hits.filter { $0.box.midY < top && $0.box.midY > filtersY + 0.01 && $0.text.count <= 14 }
-                .compactMap { match($0.text, in: cats.rarities) }
+            selectedChips = hits.filter { $0.box.midY < top && $0.box.midY > filtersY + 0.01 && $0.text.count <= 14 }
+                .sorted { $0.box.midY > $1.box.midY }
+                .compactMap { h in match(h.text, in: cats.rarities).map { (rarity: $0, y: h.box.midY) } }
+            selected = selectedChips.map(\.rarity)
             selectionKnown = true
         }
     }
@@ -1055,7 +1178,7 @@ enum Store {
         let existing = ["lifeQuests", "lifePulls", "mode", "targetApp"].contains { d.object(forKey: $0) != nil }
         if existing {
             let old: [String: Any] = ["sellDuringCooldown": true, "sellDuplicates": true, "openUnreadable": true,
-                                      "sellFromCollection": true, "sellNearTier": true, "inboxOn": true, "listOn": true]
+                                      "sellFromCollection": true, "inboxOn": true, "listOn": true]
             for (k, v) in old where d.object(forKey: k) == nil { d.set(v, forKey: k) }
         }
         d.set(true, forKey: "migratedSafeDefaults")
@@ -1173,6 +1296,17 @@ enum Phase: Equatable {
 }
 
 enum CooldownSource: String, CaseIterable { case game = "Game hourglass (read from screen)", counters = "My Epic / Lyrics counters" }
+
+// MARK: - Speed
+
+/// How patient the bot is with the game. Every tap waits for the game to react, then for the screen to hold still.
+enum Speed: String, CaseIterable, Identifiable {
+    case fast = "Fast", balanced = "Balanced", patient = "Patient"
+    var id: String { rawValue }
+    var afterTap: Double { switch self { case .fast: return 0.15; case .balanced: return 0.35; case .patient: return 0.7 } }
+    var reactWait: Double { switch self { case .fast: return 0.8; case .balanced: return 1.5; case .patient: return 2.5 } }
+    var still: Double { switch self { case .fast: return 0.15; case .balanced: return 0.4; case .patient: return 0.8 } }
+}
 
 // MARK: - Keyboard shortcuts
 
@@ -1341,6 +1475,7 @@ final class Engine: ObservableObject {
 
     private var task: Task<Void, Never>?
     @Published var paused = false
+    @Published var speed = Speed(rawValue: Store.str("speed", Speed.balanced.rawValue)) ?? .balanced { didSet { Store.set(speed.rawValue, "speed") } }
     private var pausedAt: Date?
     private var forceInbox = false, forceMarket = false
     @Published var shortcuts: [HotkeyAction: Shortcut] = Engine.loadShortcuts()
@@ -1418,7 +1553,6 @@ final class Engine: ObservableObject {
     @Published var notifyEveryQuests = Store.int("notifyEveryQuests", 10) { didSet { Store.set(notifyEveryQuests, "notifyEveryQuests") } }
     @Published var notifyAllowed = true
     /// Sell a quest's reward song when that artist is 1–2 songs from their next tier.
-    @Published var sellNearTier = Store.bool("sellNearTier", false) { didSet { Store.set(sellNearTier, "sellNearTier") } }
     @Published var sellFromCollection = Store.bool("sellFromCollection", false) { didSet { Store.set(sellFromCollection, "sellFromCollection") } }
     /// Artists whose whole catalog is collected (game says "No track found") — their quests are skipped.
     @Published var completeArtists = Set(Store.d.stringArray(forKey: "completeArtists") ?? []) { didSet { Store.set(Array(completeArtists), "completeArtists") } }
@@ -1438,6 +1572,9 @@ final class Engine: ObservableObject {
     var offerScrolls = 0
     var offerSubmittedAt: Date?
     var offerSongName = ""
+    var offerOpenedAt = Date.distantPast
+    var offerTapAt = Date.distantPast
+    var offerFixes = 0
     var listLeaving = 0
     var claimTried: [String: Date] = [:]
     var lastStableKey = ""
@@ -1462,6 +1599,9 @@ final class Engine: ObservableObject {
     @Published var shiniesProtected = 0
     var protectedOffers = Set<String>()
     var lastQuickKey = ""
+    var keyChangedAt = Date.distantPast
+    var lastTapAt = Date.distantPast
+    var tapKey = ""
     var lastNoTrackAt = Date.distantPast
     var lastCardKey = ""
     var lastCardAt = Date.distantPast
@@ -1876,6 +2016,7 @@ final class Engine: ObservableObject {
         questStatus = "Starting…"
         runStartedAt = Date()
         paused = false; pausedAt = nil; forceInbox = false; forceMarket = false
+        waitUntil = nil; waitReason = ""; networkErrors = []; popupsHandled = 0; offersThisVisit = 0
         let keys = [shortcuts[.stop].map { "\($0.label) to stop" }, shortcuts[.pause].map { "\($0.label) to pause" }].compactMap { $0 }
         note("Started \(mode == .quests ? "quests" : "drops").\(keys.isEmpty ? "" : " Press " + keys.joined(separator: ", ") + " from any app.")")
         publishWidget(force: true)
@@ -1921,7 +2062,7 @@ final class Engine: ObservableObject {
         let away = Int(Date().timeIntervalSince(pausedAt ?? Date()))
         paused = false; pausedAt = nil
         // These timers measure how long a screen has been up: don't let the pause look like the game being stuck.
-        unknownSince = nil; unstableSince = nil; lastQuickKey = ""
+        unknownSince = nil; unstableSince = nil; lastQuickKey = ""; waitUntil = nil; waitReason = ""
         note("▶︎ Resumed after \(away >= 60 ? "\(away / 60) min \(away % 60) s" : "\(away) s")")
         publishWidget(force: true)
     }
@@ -2046,6 +2187,7 @@ final class Engine: ObservableObject {
             Debug.log("blocked a tap on Re-Roll (Trader+ is off)")
             return
         }
+        lastTapAt = Date(); tapKey = lastQuickKey
         let f = win.frame  // global points, top-left origin (same space as CGEvent)
         // Safe zone: anything in the bottom ~6% can hit the home bar and close Soundmap.
         let y = min(max(hit.box.midY, 0.065), 0.92)
@@ -2062,17 +2204,82 @@ final class Engine: ObservableObject {
         click(at: p)
     }
 
-    private var lastIssueTapAt = Date.distantPast
-    /// Presses the button on Soundmap's "There was an issue" popup. True when one was on screen.
-    private func handleIssuePopup(_ hits: [TextHit], _ win: SCWindow) async -> Bool {
-        guard let b = issuePopupButton(hits) else { return false }
-        if Date().timeIntervalSince(lastIssueTapAt) < 1.2 { return true }
-        lastIssueTapAt = Date()
-        let msg = hits.first { squash($0.text).contains("therewas") || squash($0.text).contains("wentwrong") }?.text ?? "an error popup"
-        note("⚠︎ Soundmap showed “\(msg)” — pressing \(b.text)")
+    private var lastPopupAt = Date.distantPast
+    private var networkErrors: [Date] = []
+    @Published var popupsHandled = 0
+    /// After an error the bot waits before acting again; this says until when and why.
+    @Published var waitUntil: Date?
+    @Published var waitReason = ""
+
+    /// Handles a popup the bot recognises. True when one was on screen (pressed, or waiting on it).
+    private func handlePopup(_ hits: [TextHit], _ img: CGImage?, _ win: SCWindow) async -> Bool {
+        guard let d = PopupKnowledge.read(hits, image: img) else { return false }
+        let now = Date()
+        if now.timeIntervalSince(lastPopupAt) < 1.5 { return true }       // give the last press time to work
+        lastPopupAt = now
         unknownSince = nil
+        guard let b = d.button else {
+            switch d.kind {
+            case .update, .signIn, .maintenance where d.hasButtons:
+                // Only the user can deal with these: hold the run instead of guessing.
+                if !paused {
+                    note("⚠︎ Soundmap is showing a \(d.kind.rawValue): “\(d.message)” — pausing until you deal with it")
+                    notify(.stopped, "Soundmap needs you", d.message)
+                    snapshot("popup-\(d.kind)")
+                    togglePause()
+                }
+                return true
+            default:
+                return false
+            }
+        }
+        popupsHandled += 1
+        note("⚠︎ Soundmap showed a \(d.kind.rawValue): “\(d.message)” — pressing \(b.text)")
         await press(b, in: win)
+        // Patience afterwards: errors mean the game (or its server) needs a moment.
+        switch d.kind {
+        case .network:
+            networkErrors = networkErrors.filter { now.timeIntervalSince($0) < 300 } + [now]
+            let n = networkErrors.count
+            if n >= 8 {
+                note("⚠︎ \(n) connection errors in 5 minutes — pausing. Check your connection, then resume.")
+                notify(.stopped, "Soundmap keeps losing its connection", "Paused after \(n) network errors in 5 minutes.")
+                networkErrors = []
+                togglePause()
+            } else {
+                let wait = [3.0, 8, 20, 45, 90, 120, 120][min(n - 1, 6)]
+                holdOff(wait, "Waiting \(Int(wait)) s for the connection (error \(n) in 5 min)…")
+            }
+        case .maintenance: holdOff(120, "Soundmap is under maintenance — trying again in 2 min…")
+        case .issue, .notEnough: holdOff(2, "Letting the game recover from an error…")
+        default: break
+        }
         return true
+    }
+
+    private func holdOff(_ seconds: Double, _ why: String) {
+        waitUntil = Date().addingTimeInterval(seconds); waitReason = why
+        if seconds >= 8 { note(why) }
+    }
+
+    /// True while the bot is waiting after an error (it shows why instead of acting).
+    private func holdingOff(_ now: Date) -> Bool {
+        guard let w = waitUntil else { return false }
+        if now >= w { waitUntil = nil; waitReason = ""; return false }
+        questStatus = waitReason
+        return true
+    }
+
+    private var lastCaptureErrorAt = Date.distantPast
+    /// Capturing the game window failed. A missing permission ends the run; anything else is logged once in a while.
+    private func captureFailed(_ error: Error) {
+        let msg = error.localizedDescription
+        if msg.lowercased().contains("tcc") || msg.lowercased().contains("declined") {
+            refreshPermissions()
+            stop("Screen Recording isn't allowed for Soundmap Stat Tools any more — allow it again (see the banner), then press Start.")
+            return
+        }
+        if Date().timeIntervalSince(lastCaptureErrorAt) > 10 { lastCaptureErrorAt = Date(); note("Error: \(msg)") }
     }
 
     /// Called when a button needed a retry: background clicks may not be reaching the game.
@@ -2136,7 +2343,7 @@ final class Engine: ObservableObject {
 
     private func tick() async {
         let grabbed: (SCWindow, CGImage)?
-        do { grabbed = try await grab() } catch { note("Error: \(error.localizedDescription)"); return }
+        do { grabbed = try await grab() } catch { captureFailed(error); return }
         guard let (win, firstImg) = grabbed else { phase = .searching; return }
         var img = firstImg
 
@@ -2181,7 +2388,8 @@ final class Engine: ObservableObject {
         }
 
         let now = Date()
-        if await handleIssuePopup(s.hits, win) { return }
+        if await handlePopup(s.hits, img, win) { return }
+        if holdingOff(now) { return }
         switch phase {
 
         case .searching:
@@ -2342,7 +2550,7 @@ enum QPhase: Equatable {
 extension Engine {
     func questTick() async {
         let grabbed: (SCWindow, CGImage)?
-        do { grabbed = try await grab() } catch { note("Error: \(error.localizedDescription)"); return }
+        do { grabbed = try await grab() } catch { captureFailed(error); return }
         guard let (win, img) = grabbed else { questStatus = "Soundmap window not found"; return }
         let cats = self.cats
         let now = Date()
@@ -2350,16 +2558,22 @@ extension Engine {
         let quick = await Task.detached(priority: .userInitiated) { (try? recognizeText(in: img, fast: true)) ?? [] }.value
         let quickKey = quick.map { "\(squash($0.text).prefix(14))@\(Int($0.box.midY * 150))" }.joined(separator: "|")
         if quickKey != lastQuickKey {
-            lastQuickKey = quickKey
+            lastQuickKey = quickKey; keyChangedAt = now
             if unstableSince == nil { unstableSince = now }
-            if now.timeIntervalSince(unstableSince!) < 1.0 { return }
         }
+        // Patience: after a tap, give the game time to react, then let the new screen finish loading.
+        let sinceTap = now.timeIntervalSince(lastTapAt)
+        if sinceTap < speed.afterTap { return }
+        if quickKey == tapKey && sinceTap < speed.reactWait { return }            // the game hasn't reacted yet
+        if now.timeIntervalSince(keyChangedAt) < speed.still,
+           now.timeIntervalSince(unstableSince ?? now) < 2.5 { return }            // still loading (a screen that never stops moving gets through after 2.5 s)
         let hits = await Task.detached(priority: .userInitiated) { (try? recognizeText(in: img)) ?? [] }.value
         lastFrame = (img, hits)
 
         unstableSince = nil
 
-        if await handleIssuePopup(hits, win) { return }
+        if await handlePopup(hits, img, win) { return }
+        if holdingOff(now) { return }
 
         var moved: Bool?
         if let sc = scrollCheck { moved = checkScroll(before: sc, after: hits); scrollCheck = nil }
@@ -2395,25 +2609,12 @@ extension Engine {
                 if s.rarity == nil || s.title == nil { snapshot("card-unreadable") }
                 recordReceived(s)
                 let artistForShot = currentQuest?.artist
-                let claiming: Bool = { switch qphase { case .confirming, .afterMerge: return currentQuest != nil; default: return false } }()
                 let cardShiny: ShinyCheck = s.rarityHit.map { shinyCheck($0, in: img) } ?? .unsure
                 if cardShiny == .shiny {
                     rememberShiny(s.title, where: "quest reward"); note("✨ Shiny reward: \(s.title ?? "?") — keeping it")
                     notify(.rare, "✨ Shiny received!", "\(s.title ?? "?") — \(s.artist ?? "?")")
                 }
-                if claiming, sellNearTier, let more = currentQuest?.moreToTier, (1...2).contains(more),
-                   let r = s.rarity, !isKept(r), cardShiny == .normal, !isShinyKnown(s.title), let sb = s.sellButton {
-                    let v = s.sellValue ?? 0
-                    soldCount += 1; soldCoins += v; lifeSold += 1; lifeSoldCoins += v
-                    if v > bestSale { bestSale = v; bestSaleName = "\(s.title ?? "?") — \(s.artist ?? "?")" }
-                    note("Selling reward \(s.title ?? "?") [\(r)] for \(fmt(v)) — \(currentQuest!.artist) is \(more) song\(more == 1 ? "" : "s") from the next tier")
-                    saveRewardShot(img, s, quest: artistForShot, sold: true)
-                    lastCardSold = true
-                    await press(sb, in: win)
-                    lastSellAt = now
-                    finishQuest()
-                    await settle(); return
-                }
+                // Quest rewards are always kept: the bot never sells a song it got from a quest.
                 saveRewardShot(img, s, quest: artistForShot, sold: false)
                 await press(c, in: win)
                 if currentQuest != nil {
@@ -2952,8 +3153,9 @@ extension Engine {
             nextList = now.addingTimeInterval(Double(listEvery) * 60); Store.set(now.timeIntervalSince1970, "lastListAt")
             finishGoal(now); await goToMap(hits, win); return
         }
-        questStatus = "Posting songs for trade…"
-        offerStage = 1; offerTaps = 0; offerScrolls = 0
+        questStatus = "Posting offer \(offersThisVisit + 1) of \(offersPerVisit)…"
+        offerStage = 1; offerTaps = 0; offerScrolls = 0; offerFixes = 0
+        offerOpenedAt = now; offerTapAt = .distantPast
         await press(n, in: win); await settle()
     }
 
@@ -2969,33 +3171,57 @@ extension Engine {
         guard goal == .market, offerStage > 0 else { await leave(nil); return }
 
         if offerStage == 2 {                   // submitted but still here
-            if let s = offerSubmittedAt, now.timeIntervalSince(s) > 6 { await leave("the offer didn't go through.") }
+            if let s = offerSubmittedAt, now.timeIntervalSince(s) > 8 { await leave("the offer didn't go through.") }
+            else { questStatus = "Waiting for the offer to post…" }
             return
         }
-        if offerTaps == 1 && !o.selectionKnown, let s = o.submit {
-            // Added exactly one song while scrolled down: submit without scrolling back up.
-            note("Posting offer: \(offerSongName)")
-            offerStage = 2; offerSubmittedAt = now
-            await press(s, in: win); await settle(); return
-        }
-        if !o.selected.isEmpty {
-            guard o.selected.count == 1, listRarities.contains(o.selected[0]), !isKept(o.selected[0]), let s = o.submit else {
+        questStatus = "Posting offer \(offersThisVisit + 1) of \(offersPerVisit)…"
+        let sinceTap = now.timeIntervalSince(offerTapAt)
+        // Wrong songs in the offer (a tap landed on the wrong row, or one was left from before): take them out
+        // with their ✕, bottom first, instead of giving up on the visit.
+        let wrong = o.selectedChips.enumerated().filter { !listRarities.contains($0.element.rarity) || isKept($0.element.rarity) }
+        let extra = o.selectedChips.count - wrong.count > 1
+        if !wrong.isEmpty || extra {
+            if sinceTap < 1.5 { return }                     // the last ✕ is still being handled
+            if offerFixes >= 4 {
                 snapshot("offer-unexpected")
-                await leave("the offer had \(o.selected.count) songs (\(o.selected.joined(separator: ", "))) — not submitting; trying again shortly.")
-                nextList = now.addingTimeInterval(20)
+                await leave("couldn't take the extra songs out of the offer (\(o.selected.joined(separator: ", "))) — not submitting; trying again shortly.")
+                nextList = now.addingTimeInterval(30)
                 return
             }
+            let chip = wrong.last?.element ?? o.selectedChips.last!
+            offerFixes += 1
+            note("Offer has \(o.selected.count) songs (\(o.selected.joined(separator: ", "))) — removing the \(chip.rarity)")
+            offerTapAt = now
+            await tapAt(0.856, chip.y + 0.026, in: win); await settle(); return
+        }
+        if o.selected.count == 1, let s = o.submit {
+            if sinceTap < 0.8 { return }                     // let the added song settle in first
             note("Posting offer: \(offerSongName)")
             offerStage = 2; offerSubmittedAt = now
             await press(s, in: win); await settle(); return
         }
-        if offerTaps >= 2 { await leave("adding a song to the offer didn't work."); return }
+        if offerTaps >= 1 && !o.selectionKnown, let s = o.submit {
+            // Added one song while scrolled down, so the offer area isn't visible. Give the game time to add it,
+            // then submit without scrolling back up.
+            if sinceTap < 1.5 { return }
+            note("Posting offer: \(offerSongName)")
+            offerStage = 2; offerSubmittedAt = now
+            await press(s, in: win); await settle(); return
+        }
+        // Tapped + but nothing is in the offer yet: wait for the game before tapping again.
+        if offerTaps > 0 && o.selected.isEmpty && sinceTap < 2.5 { questStatus = "Adding the song…"; return }
+        if offerTaps >= 3 { await leave("adding a song to the offer didn't work."); return }
         if let row = o.rows.first(where: { listRarities.contains($0.rarity) && usable($0) }) {
             offerSongName = "\(row.title) — \(row.artist) [\(row.rarity)]"
-            offerTaps += 1
+            offerTaps += 1; offerTapAt = now
             await tapAt(0.885, row.tapY, in: win); await settle(); return
         }
-        if offerScrolls >= 6 || (offerScrolls > 0 && moved == false) {
+        // Your songs may still be loading: give the list a few seconds before deciding there's nothing to post.
+        if o.rows.isEmpty && offerScrolls == 0 && now.timeIntervalSince(offerOpenedAt) < 4 {
+            questStatus = "Waiting for your songs to load…"; return
+        }
+        if offerScrolls >= 8 || (offerScrolls > 0 && moved == false) {
             await leave("no \(listRarities.sorted().joined(separator: "/")) songs to put up (shinies are never posted)."); return
         }
         offerScrolls += 1
@@ -3544,7 +3770,7 @@ extension Engine {
 
     /// Scroll the game window. Direction self-corrects if the system flips it.
     func scroll(_ win: SCWindow, down: Bool) async {
-        lastScrollAt = Date()
+        lastScrollAt = Date(); lastTapAt = Date(); tapKey = lastQuickKey
         let f = win.frame
         let p = CGPoint(x: f.midX, y: f.minY + f.height * 0.55)
         CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
@@ -4195,6 +4421,14 @@ struct ContentView: View {
             }
             .navigationTitle((page ?? .dashboard).rawValue)
             .toolbar {
+                if e.running {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button { e.togglePause() } label: {
+                            Label(e.paused ? "Resume" : "Pause", systemImage: e.paused ? "playpause.fill" : "pause.fill")
+                        }
+                        .help(e.paused ? "Resume" : "Pause\(e.shortcuts[.pause].map { " (\($0.label))" } ?? "")")
+                    }
+                }
                 ToolbarItem(placement: .primaryAction) {
                     Button { e.toggle() } label: {
                         Label(e.running ? "Stop" : "Start", systemImage: e.running ? "stop.fill" : "play.fill")
@@ -4415,7 +4649,7 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(e.paused ? "Paused" : e.running ? "Running" : "Stopped")
                     .font(Theme.display(26)).foregroundStyle(e.paused ? Theme.pause : Theme.ink).lineLimit(1).fixedSize()
-                Text(e.running ? e.phaseText : "\(e.mode.rawValue) mode, ready to start")
+                Text(e.running ? e.phaseText : "\(e.mode.rawValue) mode, ready to start\(e.shortcuts[.stop].map { " · \($0.label) stops" } ?? "")\(e.shortcuts[.pause].map { ", \($0.label) pauses" } ?? "")")
                     .font(.callout).foregroundStyle(Theme.muted).lineLimit(1)
             }
             Spacer()
@@ -4477,7 +4711,12 @@ struct ContentView: View {
                                                set: { v in if v == 0 { e.listOn = false } else { e.listOn = true; e.listEvery = v } })) { $0 == 0 ? "Off" : "\($0) min" }
             }
             controlRow("Offers per visit") {
-                OptionPills(options: [1, 2, 3, 5, 10], selection: $e.offersPerVisit) { "\($0)" }
+                OptionPills(options: Array(Set([1, 2, 3, 5, 10, 15, 20, e.offersPerVisit])).sorted(), selection: $e.offersPerVisit) { "\($0)" }
+            }
+            controlRow("Speed") {
+                OptionPills(options: Speed.allCases, selection: $e.speed) { $0.rawValue }
+                Text(e.speed == .fast ? "Quickest, for a fast connection" : e.speed == .balanced ? "Waits for each screen to load" : "Extra time for a slow connection")
+                    .font(.callout).foregroundStyle(Theme.muted).lineLimit(1).padding(.leading, 6)
             }
             controlRow("Trader+") {
                 OptionPills(options: [false, true], selection: $e.traderPlus) { $0 ? "On" : "Off" }
@@ -4491,9 +4730,16 @@ struct ContentView: View {
                 Label(e.readyQuestsSeen == 0 ? "No quests ready" : "\(e.readyQuestsSeen) ready to claim", systemImage: "checkmark.circle")
                 if e.rememberedQuests > 0 { Label("\(e.rememberedQuests) quests remembered", systemImage: "brain") }
                 Label(e.shinySongs.isEmpty ? "No shinies seen" : "\(e.shinySongs.count) shinies protected", systemImage: "sparkles")
+                if e.popupsHandled > 0 { Label("\(e.popupsHandled) error popup\(e.popupsHandled == 1 ? "" : "s") handled", systemImage: "exclamationmark.bubble") }
                 if let ev = e.eventBanner { Label(ev, systemImage: "calendar") }
             }
             .font(.callout).foregroundStyle(Theme.muted).lineLimit(1)
+            if e.running, let w = e.waitUntil {
+                TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                    Label("\(e.waitReason) \(max(0, Int(w.timeIntervalSince(ctx.date).rounded(.up)))) s left", systemImage: "wifi.exclamationmark")
+                        .font(.callout).foregroundStyle(Theme.pause).lineLimit(1)
+                }
+            }
         }
         .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -4984,7 +5230,6 @@ struct ContentView: View {
                     NumStepper(label: "Re-check skipped quests after", value: $e.questRetryMin, range: 1...240, suffix: "min", tint: .green)
                     Text("Claims finished quests first, then completes merge quests. Radiant Artist and Weekly Shiny quests are skipped.")
                         .font(.caption).subtle()
-                    Toggle("Sell the reward when its artist is 1–2 songs from the next tier", isOn: $e.sellNearTier)
                     Toggle("Sell 2 songs when an artist's catalog is complete", isOn: $e.sellFromCollection)
                     if !e.completeArtists.isEmpty {
                         HStack {
@@ -5265,7 +5510,7 @@ let soundmapGuide: [GuideSection] = [
         ("Unsure", "If a rarity can't be read, or a shiny glow is borderline, the bot does nothing with that song."),
     ]),
     GuideSection(title: "Selling", icon: "dollarsign.circle.fill", color: .yellow, items: [
-        ("Near a tier", "With “Sell the reward when its artist is 1–2 songs from the next tier” on (Settings → Quests), that quest reward is sold instead of collected. Off by default."),
+        ("Quest rewards", "Always collected and kept. The bot never sells a song it got from a quest."),
         ("Full catalog", "“Error — No track found” means you own the artist's whole catalog. The bot opens the artist page → Your Collection → ⚙ → Select to sell, ticks 2 Commons/Uncommons, sells them and claims again."),
         ("Never sold", "Epic, Radiant, Moment, Lyrics and Exclusive (editable), and every shiny (a chip with a glow around it)."),
     ]),
@@ -5282,6 +5527,10 @@ let soundmapGuide: [GuideSection] = [
     ]),
     GuideSection(title: "Popups and recovery", icon: "lifepreserver.fill", color: .red, items: [
         ("OK popups", "“Quest unavailable” (skipped 30 min), “Quest updated” (re-read), “No track found” (sell 2 songs)."),
+        ("Error popups", "“Error — Network request failed”, “There was an issue”, “Something went wrong” and similar: the bot reads the message, presses only a button that just closes it (OK, Understood, Close, Try again…), and never one that spends, sells, trades or signs in."),
+        ("Connection trouble", "After a network error the bot waits before carrying on: 3 s, then 8, 20, 45, 90 s if errors keep coming. After 8 in 5 minutes it pauses and notifies you."),
+        ("Needs you", "An update, sign-in or maintenance popup pauses the run and notifies you instead of guessing."),
+        ("Speed", "Dashboard → Speed. Every tap waits for the game to react and for the next screen to finish loading. Patient gives a slow connection more time; Fast is for a quick one."),
         ("Re-roll popup", "“You have 5 free re-rolls” — closed by tapping just outside the box."),
         ("Trader+ re-roll popup", "“You have unlimited quest re-rolls while super trader booster is active” — its green Re-roll button is what re-rolls the quest, so with Trader+ on the bot taps it every time."),
         ("Lost", "On an unknown screen the bot presses OK if offered, otherwise taps the back arrow until it recognises the screen, and saves a snapshot."),
@@ -5329,7 +5578,7 @@ struct GuidePage: View {
 let screenMemory: [(String, String)] = [
     ("Map", "Taps Quest (or the Inbox / Trade tab when a check is due)."),
     ("Drop popup “Open for N”", "Drops mode: opens it if the price, rarity and genre pass your filters."),
-    ("Song card (Collect)", "Collects it — or sells it (cooldown, duplicates, worth ≥ X, or a quest reward 1–2 songs from the next tier). Never sells never-sell rarities."),
+    ("Song card (Collect)", "A quest reward is always collected. Other cards follow your selling rules (cooldown, duplicates, worth ≥ X). Never sells never-sell rarities."),
     ("Quest list", "Claims any ✓ finished quest it comes across while working down the list; tries merge quests (cheapest first); skips only the two special quests at the top (Radiant Artist Quest, Weekly Shiny Quest); ignores rows behind “Add a new quest”."),
     ("Quest page (merge)", "Adds songs with + below Filters (never removes), taps Open when ready; skips if no songs."),
     ("Quest page (trade)", "Taps Open when “You can unlock now!”; with Trader+ re-rolls to ≤ X people."),
@@ -5342,7 +5591,8 @@ let screenMemory: [(String, String)] = [
     ("Artist page", "Only during a sell: scrolls to “Your Collection” and opens it. Never taps Shiny Loot Box or Market."),
     ("Inbox trade offer", "Accepts / confirms fair trades incl. 2-for-1 (🤝, Accept, Confirm); declines only clearly unfair ones it can fully read — never one it can't read."),
     ("Trade market (Yours N)", "On schedule: New Offer → one Common/Uncommon song → Submit Offer, several per visit, up to your “Yours” limit."),
-    ("New Offer page", "Adds one song with + (never a shiny, never a never-sell rarity), checks it's the only one, taps Submit Offer."),
+    ("New Offer page", "Waits for your songs to load, adds one song with + (never a shiny, never a never-sell rarity), waits until it shows in the offer, takes out any extra song with its ✕, then taps Submit Offer."),
+    ("Error popup (“Network request failed”, “There was an issue”…)", "Presses OK / Understood / Close, then waits longer after each connection error. Update, sign-in and maintenance popups pause the run."),
     ("Add-new-artist page", "Taps the back arrow."),
     ("Shiny song (chip with a glow)", "Remembered for the session; never traded, merged, posted or sold. Unsure glow = left alone."),
     ("“Acquire shiny, epics or radiants” quest", "Can't be opened (no ›); completes passively. Claimed when it shows ✓."),
@@ -5527,6 +5777,17 @@ if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
         exit(0)
     }
     dispatchMain()
+}
+if let i = args.firstIndex(of: "--popup-image"), i + 1 < args.count {
+    for path in args[(i + 1)...] where !path.hasPrefix("--") {
+        let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil)!
+        let img = CGImageSourceCreateImageAtIndex(src, 0, nil)!
+        let hits = try recognizeText(in: img)
+        if let d = PopupKnowledge.read(hits, image: img) {
+            print("\(URL(fileURLWithPath: path).lastPathComponent): \(d.kind.rawValue) — “\(d.message)” → \(d.button.map { String(format: "press %@ at %.3f,%.3f", $0.text, $0.box.midX, $0.box.midY) } ?? (d.hasButtons && [.update, .signIn, .maintenance].contains(d.kind) ? "pause and notify" : "ignored"))")
+        } else { print("\(URL(fileURLWithPath: path).lastPathComponent): no popup") }
+    }
+    exit(0)
 }
 if let i = args.firstIndex(of: "--trade-image"), i + 1 < args.count {
     let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: args[i + 1]) as CFURL, nil)!

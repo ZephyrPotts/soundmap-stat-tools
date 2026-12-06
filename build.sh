@@ -15,7 +15,7 @@
 set -e
 cd "$(dirname "$0")"
 APP="Soundmap Stat Tools.app"
-VERSION="1.0.0"
+VERSION="1.0.1"
 BUILD="$(date +%Y%m%d.%H%M)"
 WEXT="$APP/Contents/PlugIns/QuestWidget.appex"
 RELEASE=0; [[ "$1" == "--release" ]] && RELEASE=1

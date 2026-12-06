@@ -12,8 +12,9 @@ A Mac app that plays the quest grind in **Soundmap** for you. It reads the game 
 - **Memory:** remembers which quests it couldn't do and why, then re-tries them when a new song arrives or after a few minutes.
 - **Trades:** accepts fair trade offers in your inbox (same number of songs, same-or-better rarity, 2-for-1 in your favour) and declines unfair ones. A shiny counts as worth more than any normal Common, Uncommon or Rare, and Epic, Lyrics and the other special rarities rank above those.
 - **Valuable songs:** spots shinies by their glow, and Epic, Lyrics, Radiant, Moment and Exclusive by name. It never trades, merges, posts or sells them, and notifies you when you get one.
-- **Error popups:** presses **Understood** when Soundmap shows “There was an issue”, so a run doesn't stall.
-- **Market offers:** posts Common/Uncommon songs on a schedule you choose.
+- **Error popups:** closes “Network request failed”, “There was an issue” and other error popups with OK or Understood, and waits longer after each connection error. It pauses and tells you when a popup needs you (an update or sign-in).
+- **Patience:** waits for the game to react and finish loading after every tap. Pick Fast, Balanced or Patient under Dashboard → Speed.
+- **Market offers:** posts Common/Uncommon songs on a schedule you choose, as many per visit as you set.
 - **Trader+ (Super Trader Boost):** re-rolls quests until they become “Trade with ≤ N people”, using Soundmap's unlimited re-roll popup.
 - **Drops mode:** opens map drops within a coin budget and the rarities you choose.
 - **Dashboard:** shows the current quest's progress, a countdown to the next action, quests per hour, and pictures of every reward collected this session.
@@ -28,6 +29,8 @@ A Mac app that plays the quest grind in **Soundmap** for you. It reads the game 
 ## Safety rules it always follows
 
 - **Coins:** never spends them on quests. It only opens free “Open drop” rewards.
+- **Quest rewards:** always collected, never sold.
+- **Popups:** only presses buttons that close a popup. Never one that buys, sells, trades, signs in or updates.
 - **Shinies:** never trades, merges, posts or sells a shiny. It spots them by the glow around the rarity chip, remembers them for the session, and ignores any trade it isn't sure about.
 - **Trades it can't read:** never declines a trade it couldn't fully read.
 - **Re-roll:** never presses Re-roll unless you've turned Trader+ on.
