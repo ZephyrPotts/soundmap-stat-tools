@@ -5,7 +5,7 @@ on a colourful background with a headline, a short description and three feature
     python3 tools/promo.py --game game.png --app app.png --out docs/promo-quests.png \
         --title "Quests on autopilot" --text "One sentence about it." \
         --points "First point|Second point|Third point" [--palette quests|trading|trader] \
-        [--blur "x,y,w,h;..."]   # areas of the game picture to blur (fractions of its width/height, from the top-left)
+        [--blur "x,y,w,h;..."] [--side-by-side]   # areas of the game picture to blur (fractions of its width/height, from the top-left)
 
 Needs Pillow (pip3 install pillow).
 """
@@ -121,6 +121,24 @@ def make(a):
     d.text((x, H - 130), "Soundmap Stat Tools", font=font(40, "Heavy"), fill=INK)
     d.text((x, H - 80), "Unofficial, not affiliated with Soundmap", font=font(28, "Medium"), fill=(255, 255, 255, 150))
 
+    if a.side_by_side:
+        # Phone and a wide app picture next to each other, nothing covered (for short, wide pictures)
+        game = blur_areas(Image.open(a.game).convert("RGB"), [b for b in (a.blur or "").split(";") if b.strip()])
+        game = game.crop((0, int(game.height * a.crop_top), game.width, game.height))
+        ph = phone(game, 1100)
+        px, py = 1000, (H - ph.height) // 2
+        app = Image.open(a.app).convert("RGB")
+        aw = W - 110 - (px + ph.width + 60)
+        app = app.resize((aw, int(app.height * aw / app.width)), Image.LANCZOS)
+        ax, ay = px + ph.width + 60, (H - app.height) // 2
+        shadow(canvas, (ax, ay, ax + app.width, ay + app.height), 28)
+        canvas.alpha_composite(rounded(app, 28), (ax, ay))
+        shadow(canvas, (px, py, px + ph.width, py + ph.height), 96, blur=70, opacity=180)
+        canvas.alpha_composite(ph, (px, py))
+        canvas.convert("RGB").save(a.out, optimize=True)
+        print("saved", a.out)
+        return
+
     # Right: app window behind, phone in front
     app = Image.open(a.app).convert("RGB")
     aw = 1100
@@ -150,5 +168,6 @@ if __name__ == "__main__":
     ap.add_argument("--points", default="")
     ap.add_argument("--palette", default="quests")
     ap.add_argument("--blur", default="")
+    ap.add_argument("--side-by-side", action="store_true", help="phone and app next to each other (for a short, wide app picture)")
     ap.add_argument("--crop-top", type=float, default=0.054, help="fraction of the game picture to trim from the top (iPhone Mirroring toolbar)")
     make(ap.parse_args())

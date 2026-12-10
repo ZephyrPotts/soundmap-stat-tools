@@ -15,10 +15,35 @@ A Mac app that plays the quest grind in **Soundmap** for you. It reads the game 
 - **Error popups:** closes “Network request failed”, “There was an issue” and other error popups with OK or Understood, and waits longer after each connection error. It pauses and tells you when a popup needs you (an update or sign-in).
 - **Patience:** waits for the game to react and finish loading after every tap. Pick Fast, Balanced or Patient under Dashboard → Speed.
 - **Market offers:** posts Common/Uncommon songs on a schedule you choose, as many per visit as you set.
-- **Trader+ (Super Trader Boost):** re-rolls quests until they become “Trade with ≤ N people”, using Soundmap's unlimited re-roll popup.
+- **Trader+ (Super Trader Boost):** re-rolls quests until they become “Trade with ≤ N people”, using Soundmap's unlimited re-roll popup. With **Finish first** on, it completes merge quests you have the songs for before re-rolling.
+- **Learning:** when a button doesn't respond, it tries a slightly different spot and remembers what worked.
 - **Drops mode:** opens map drops within a coin budget and the rarities you choose.
-- **Dashboard:** shows the current quest's progress, a countdown to the next action, quests per hour, and pictures of every reward collected this session.
+- **Dashboard:** shows the current quest's progress, a countdown to the next action, quests per hour, pictures of every reward collected this session, and a summary of the last run.
+- **History:** a 14-day chart, recent runs and your valuable songs on the Collection page.
+- **Schedule and menu bar:** stop after N quests or at a set hour, start at a set hour, and control the bot from the menu bar.
+- **Updates:** tells you when a new version is on GitHub. The check only asks GitHub for the latest release number; nothing about you is sent.
 - **Extras:** a desktop widget (build from source), notifications, and a built-in guide.
+
+## New in 1.1
+
+![Your week: a Christmas event prize in the game next to the app's weekly recap card](docs/promo-week.jpg)
+
+- **Your week:** a recap card on the Stats page with the last 7 days' quests, songs merged, XP, drops, trades, coins and event prizes, plus a collage of your best pulls. Save it as a picture.
+- **XP tracker:** a small circle on the Dashboard shows your level and how far you are to the next one, from a screenshot of your Level screen. It counts XP from quests, trades and pulls, spots Double XP events on its own, and forecasts when you'll level up.
+- **Event prizes:** handles seasonal event screens (like Christmas ornaments) and records what you won on the Stats page.
+- **Smarter quests:** re-rolls instead of backing out of quests you can't finish, learns which kinds of quest you rarely have songs for and leaves them for last, and remembers artists whose catalog is full or nearly full.
+- **Pull timeline and artist meters:** every recent drop as a bar coloured by rarity, and a meter for each artist near a full catalog.
+- **Showcase looks:** Epic, Moment, Lyrics, Edition and shiny cards each get their own effect, and Epics and Moments keep their tall shape.
+- **Run health and self-recovery:** each run gets a health score, and after a refused tap the bot can close the screen and carry on by itself (shop and payment screens are always left to you).
+- **Self-check:** re-reads saved game screenshots after every build, so a change that breaks screen reading shows up before a live run.
+- **Backups:** your stats, showcase, XP and settings are zipped automatically when a new version opens, or any time from Settings.
+- **Phone alerts:** optional alerts on your phone through the free ntfy app. Off until you pick a topic.
+- **Now playing background:** optionally colours the app's background from the cover of the song playing in Music or Spotify.
+- **Snow theme:** pixel snow, Christmas lights and falling snow until January 1, 2027.
+
+![Use your Mac while it runs: the game's quest list next to the running Dashboard](docs/promo-background.jpg)
+
+- **Use your Mac while it runs:** with **Background clicks** on, taps go straight to iPhone Mirroring while it stays behind your other windows. Your pointer doesn't move and the app you're using stays in front. Scrolls and swipes still need the mouse, so **Share the mouse** waits until you stop moving it or typing, then puts your pointer and app back.
 
 ![Trader+ re-rolls: Soundmap's unlimited re-roll popup next to the Dashboard](docs/promo-trader.jpg)
 
@@ -28,14 +53,17 @@ A Mac app that plays the quest grind in **Soundmap** for you. It reads the game 
 
 ## Safety rules it always follows
 
+- **Gems, diamonds and money:** never spent. Every tap is checked first: it won't tap anything on a row with a gem/diamond price, a currency price, or words like Buy, Shop or Loot Box, and it pauses if a shop or payment screen opens.
 - **Coins:** never spends them on quests. It only opens free “Open drop” rewards.
-- **Quest rewards:** always collected, never sold.
+- **Quest rewards:** collected, never sold — except, if you switch it on, plain Common/Uncommon/Rare rewards from an artist whose whole catalog you already have (never a shiny or Epic).
 - **Popups:** only presses buttons that close a popup. Never one that buys, sells, trades, signs in or updates.
-- **Shinies:** never trades, merges, posts or sells a shiny. It spots them by the glow around the rarity chip, remembers them for the session, and ignores any trade it isn't sure about.
+- **Shinies:** never trades, merges, posts or sells a shiny. It spots them by the glowing ring around the rarity chip (a dark pill with a bright ring that fades out), remembers them between runs, and leaves alone any song or trade it isn't sure about.
 - **Trades it can't read:** never declines a trade it couldn't fully read.
 - **Re-roll:** never presses Re-roll unless you've turned Trader+ on.
 - **Phone gestures:** never taps the iPhone home bar, which would close the game.
-- **New installs:** everything that sells, trades, posts or spends starts **off**. You switch on what you want.
+- **Getting lost:** if it can't find its way back to a known screen after 12 tries, it pauses instead of guessing, and saves the last few screens to the debug folder.
+- **New installs:** everything that sells, trades, posts or spends starts **off**. You switch on what you want. That includes selling plain Rares and switching to Drops during Double XP.
+- **Background taps:** held while you're typing, because the game briefly receives the keyboard during each tap.
 
 ## Requirements
 
@@ -91,6 +119,7 @@ cd soundmap-stat-tools
 - **Reading mistakes:** text reading can misread names or numbers. The bot double-checks anything it's about to merge, sell or trade, and skips what it isn't sure about.
 - **Speed:** game animations limit it, at roughly 5 seconds per quest at best.
 - **Game updates:** a change to Soundmap's layout can break it until the bot is updated.
+- **Background clicks:** use private macOS functions, so a macOS update may stop them working. If taps stop reaching the game, the bot switches to normal clicks for the rest of the run. iPhone Mirroring doesn't accept scrolls or swipes in the background.
 
 ## Reporting a problem
 

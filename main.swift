@@ -11,6 +11,7 @@ import UniformTypeIdentifiers
 import WidgetKit
 import UserNotifications
 import Carbon
+import Charts
 
 // MARK: - Categories (rarities + genres), editable as JSON
 
@@ -282,6 +283,7 @@ struct QuestRow {
     var ready = false          // green ✓ on the row: finished, waiting to be claimed
     var moreToTier: Int?       // "2 more songs to platinum" → 2
     var artistHit: TextHit?    // tapping the artist name opens the artist page
+    var claimButton: TextHit?  // a green "Claim" button on the card itself: tapping it claims without opening the quest
     var kind: String {
         let r = requirement.lowercased()
         if r.hasPrefix("merge") { return "merge" }
@@ -449,11 +451,18 @@ struct QuestView {
                 || (t.hasPrefix("acquire") && card.count >= 3 && h.box.midY < card[1].box.midY - 0.001 && card.firstIndex(where: { $0.text == h.text }) == card.count - 1)
         }
         for card in cards where card.count >= 2 {
-            let artistHit = card[0]
+            var artistHit = card[0]
+            var nameUnreadable = false
             // Artist name cut off above the screen edge: the first line is already quest text.
             if Self.isRequirement(artistHit) || artistHit.low.hasPrefix("acquire") || artistHit.low.hasPrefix("names ")
-                || artistHit.low.hasPrefix("with ") || artistHit.low.hasPrefix("start") { continue }
-            var rest = Array(card.dropFirst())
+                || artistHit.low.hasPrefix("with ") || artistHit.low.hasPrefix("start") {
+                // …unless the card sits well inside the list: then the name is there but in a script the text reader
+                // can't read (Japanese, Chinese, Korean: "照井順政"). Keep the card under a placeholder name.
+                guard Self.isRequirement(artistHit), artistHit.box.maxY < 0.76, artistHit.box.minY > 0.15 else { continue }
+                nameUnreadable = true
+                artistHit = TextHit(text: "Unreadable artist name", box: artistHit.box.offsetBy(dx: 0, dy: 0.03))
+            }
+            var rest = nameUnreadable ? card : Array(card.dropFirst())
             var progress: TextHit?
             if rest.count >= 2, let last = rest.last, isProgress(last, card) { progress = last; rest.removeLast() }
             guard let first = rest.first else { continue }
@@ -471,8 +480,14 @@ struct QuestView {
             if (rl.contains(" more ") && rl.contains(" to ")) || rl.hasPrefix("more levels") { continue }
             let name = artistHit.text.trimmingCharacters(in: CharacterSet(charactersIn: " •·.*\"'…™"))
             var row = QuestRow(artist: name.isEmpty ? "?" : name, requirement: req, hit: first)
-            row.artistHit = artistHit
+            row.artistHit = nameUnreadable ? nil : artistHit
             if let image { row.ready = rest.contains { hasGreenCheck(row: $0, in: image) } || hasGreenCheck(row: artistHit, in: image) }
+            // Some finished cards show a green "Claim" button on the right instead of a ✓.
+            let cardTop = artistHit.box.maxY + 0.01, cardBottom = (progress ?? rest.last ?? first).box.minY - 0.02
+            if let c = hits.first(where: { $0.low.trimmingCharacters(in: .punctuationCharacters) == "claim" && $0.box.minX > 0.5
+                                           && $0.box.midY < cardTop && $0.box.midY > cardBottom }) {
+                row.claimButton = c; row.ready = true
+            }
             if let p = progress, p.low.contains(" more song") { row.moreToTier = firstNumber(p.text) }
             row.openable = hits.contains { ($0.low == ">" || $0.text.hasSuffix(">")) && abs($0.box.midY - first.box.midY) < 0.04 }
             quests.append(row)
@@ -504,14 +519,16 @@ func chipHue(_ chip: TextHit, in img: CGImage) -> Double? {
     let W = CGFloat(img.width), H = CGFloat(img.height)
     let r = CGRect(x: chip.box.minX * W, y: (1 - chip.box.maxY) * H, width: chip.box.width * W, height: chip.box.height * H)
         .integral.intersection(CGRect(x: 0, y: 0, width: W, height: H))
-    guard r.width > 2, r.height > 2, let crop = img.cropping(to: r) else { return nil }
-    let px = rgba(crop)
+    guard r.width > 2, r.height > 2 else { return nil }
+    let px = framePixels(img), w = img.width
     var sx = 0.0, sy = 0.0, n = 0
-    for i in stride(from: 0, to: px.count, by: 4) {
-        let c = NSColor(srgbRed: CGFloat(px[i]) / 255, green: CGFloat(px[i + 1]) / 255, blue: CGFloat(px[i + 2]) / 255, alpha: 1)
-        guard c.saturationComponent > 0.35, c.brightnessComponent > 0.4 else { continue }
-        let h = Double(c.hueComponent) * 2 * .pi
-        sx += cos(h); sy += sin(h); n += 1
+    for y in Int(r.minY)..<Int(r.maxY) {
+        for x in Int(r.minX)..<Int(r.maxX) {
+            let i = (y * w + x) * 4
+            guard let (h, sat, v) = hsv(px[i], px[i + 1], px[i + 2]), sat > 0.35, v > 0.4 else { continue }
+            let a = h / 180 * .pi
+            sx += cos(a); sy += sin(a); n += 1
+        }
     }
     guard n >= 6 else { return nil }
     var deg = atan2(sy, sx) * 180 / .pi
@@ -534,6 +551,36 @@ func cardArtDetail(_ img: CGImage) -> Double {
     for i in stride(from: 0, to: px.count, by: 4) { lum.append(0.299 * Double(px[i]) + 0.587 * Double(px[i + 1]) + 0.114 * Double(px[i + 2])) }
     let mean = lum.reduce(0, +) / Double(lum.count)
     return (lum.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Double(lum.count)).squareRoot()
+}
+
+/// Hue (degrees), saturation and brightness of one pixel; nil for pure black.
+@inline(__always) func hsv(_ R: UInt8, _ G: UInt8, _ B: UInt8) -> (Double, Double, Double)? {
+    let r = Double(R) / 255, g = Double(G) / 255, b = Double(B) / 255
+    let mx = max(r, g, b), mn = min(r, g, b), d = mx - mn
+    guard mx > 0 else { return nil }
+    guard d > 0 else { return (0, 0, mx) }
+    var h: Double
+    if mx == r { h = (g - b) / d } else if mx == g { h = (b - r) / d + 2 } else { h = (r - g) / d + 4 }
+    h *= 60; if h < 0 { h += 360 }
+    return (h, d / mx, mx)
+}
+
+/// The whole frame as RGBA bytes (top row first), decoded once per captured frame and reused by every chip
+/// check on that frame. (Cropping and redrawing the frame for each chip made the app lag on song lists.)
+enum FramePixelCache {
+    static let lock = NSLock()
+    static var image: CGImage?
+    static var pixels: [UInt8] = []
+}
+extension FramePixelCache {
+    static func drop() { lock.lock(); image = nil; pixels = []; lock.unlock() }
+}
+func framePixels(_ img: CGImage) -> [UInt8] {
+    FramePixelCache.lock.lock(); defer { FramePixelCache.lock.unlock() }
+    if let c = FramePixelCache.image, c === img { return FramePixelCache.pixels }
+    let px = rgba(img)
+    FramePixelCache.image = img; FramePixelCache.pixels = px
+    return px
 }
 
 func rgba(_ img: CGImage) -> [UInt8] {
@@ -570,11 +617,212 @@ func chipGlowScore(_ chip: TextHit, in img: CGImage) -> Double {
     return total > 0 ? Double(g) / Double(total) : 0
 }
 
+/// A shiny's rarity chip is a DARK pill with a bright ring in the chip's colour at its edge, and a soft glow
+/// that fades out around it. A normal chip is a flat tinted pill with no ring. This looks along 6 short lines
+/// (3 columns × up and down) from the chip's text outward and counts how many show that ring:
+///  • a peak of the chip's colour 0.7–2.3 text-heights from the centre,
+///  • clearly brighter than the pill's inside, which must be dark (a normal pill is tinted),
+///  • a glow at least 0.2 text-heights wide (filter buttons have a thin crisp outline instead),
+///  • fading to under 60% a little further out (a coloured background — card art, a quest header — stays bright).
+/// Tested on 255 chips from real screens: every shiny scored 5–6, every normal chip 0.
+func chipRingVotes(_ chip: TextHit, in img: CGImage) -> Int {
+    let W = CGFloat(img.width), H = CGFloat(img.height)
+    let th = chip.box.height * H, tw = chip.box.width * W
+    guard th >= 4, tw >= 6 else { return 0 }
+    let cx = chip.box.midX * W, cy = (1 - chip.box.midY) * H
+    let q = squash(chip.text)
+    let fallback: Double? = q.contains("uncommon") ? 275 : q.contains("common") ? 125 : q.contains("rare") ? 22 : nil
+    guard let hue = chipHue(chip, in: img) ?? fallback else { return 0 }
+    let reach = 3.4 * th
+    let rect = CGRect(x: cx - tw / 2, y: cy - reach, width: tw, height: 2 * reach).integral
+        .intersection(CGRect(x: 0, y: 0, width: W, height: H))
+    guard rect.width >= 3, rect.height >= 3 else { return 0 }
+    let px = framePixels(img), fw = img.width
+    let ox = Int(rect.minX), oy = Int(rect.minY), cw = Int(rect.width), ch = Int(rect.height)
+    func strength(_ x: Int, _ y: Int) -> Double {
+        guard x >= 0, x < cw, y >= 0, y < ch else { return 0 }
+        let i = ((y + oy) * fw + x + ox) * 4
+        let r = Double(px[i]) / 255, g = Double(px[i + 1]) / 255, b = Double(px[i + 2]) / 255
+        let mx = max(r, g, b), mn = min(r, g, b), d = mx - mn
+        guard mx > 0, d / mx > 0.25 else { return 0 }
+        var h: Double
+        if mx == r { h = (g - b) / d } else if mx == g { h = (b - r) / d + 2 } else { h = (r - g) / d + 4 }
+        h *= 60; if h < 0 { h += 360 }
+        var dh = abs(h - hue); if dh > 180 { dh = 360 - dh }
+        return dh < 40 ? mx : 0
+    }
+    let x0 = Double(cx - tw / 2 - rect.minX), y0 = Double(cy - rect.minY), t = Double(th)
+    var votes = 0
+    for fx in [0.3, 0.5, 0.7] {
+        let X = Int(x0 + fx * Double(tw))
+        for sgn in [-1.0, 1.0] {
+            let prof: [Double] = (Int(0.5 * t)..<Int(3.4 * t)).map { k in strength(X, Int(y0 + sgn * Double(k))) }
+            let a = Int(0.2 * t), b = min(Int(1.8 * t), prof.count)
+            guard b > a else { continue }
+            let pk = (a..<b).max { prof[$0] < prof[$1] }!
+            let peak = prof[pk]
+            let fill = pk > 1 ? prof[0..<(pk - 1)].min() ?? 0 : 0
+            let o = pk + Int(1.1 * t)
+            let outer = o + 3 <= prof.count ? (prof[o] + prof[o + 1] + prof[o + 2]) / 3 : 0
+            var gw = 0
+            for j in (pk + 1)..<prof.count { if prof[j] >= 0.35 * peak { gw += 1 } else { break } }
+            if Double(gw) / t >= 0.2 && peak >= 0.2 && fill < 0.12 && peak > fill * 1.5 + 0.05 && outer < peak * 0.6 { votes += 1 }
+        }
+    }
+    return votes
+}
+
 /// Three-way answer so the bot can leave a song alone when it isn't sure.
 enum ShinyCheck { case normal, shiny, unsure }
 func shinyCheck(_ chip: TextHit, in img: CGImage) -> ShinyCheck {
-    let s = chipGlowScore(chip, in: img)
-    return s >= 0.25 ? .shiny : s >= 0.07 ? .unsure : .normal
+    let v = chipRingVotes(chip, in: img)
+    let base: ShinyCheck = v >= 4 ? .shiny : v >= 2 ? .unsure : .normal
+    guard let fp = ShinyRefs.fingerprint(chip, in: img) else { return base }
+    ShinyRefs.learn(fp, votes: v, chip: chip, img: img)
+    // Pictures only ever add caution: a chip the ring check calls plain but that looks like the shiny
+    // chips seen before is left alone. They never turn a shiny or unsure chip into a plain one.
+    if base == .normal, ShinyRefs.looksShiny(fp) { return .unsure }
+    return base
+}
+
+/// Picture memory for shiny detection. Every chip the ring check is certain about (5–6 votes = shiny, 0 = plain)
+/// is stored as a small fingerprint: a 16 × 12 map of where the chip's own colour glows around it. A new chip is
+/// compared with the closest stored ones; if it looks like the shinies, the bot treats it as "maybe shiny".
+/// Kept in shiny-references.json; a small picture of each shiny chip goes in shiny-references/.
+enum ShinyRefs {
+    struct Ref: Codable { var v: [Float]; var shiny: Bool }
+    static let cols = 16, rows = 12
+    static let lock = NSLock()
+    static var refs: [Ref] = {
+        guard let d = try? Data(contentsOf: url), let r = try? JSONDecoder().decode([Ref].self, from: d) else { return [] }
+        return r
+    }()
+    /// Built in: shiny chips from pictures shipped with the app (Resources/ShinyReferences), never forgotten.
+    static let builtIn: [Ref] = {
+        guard let dir = Bundle.main.resourceURL?.appendingPathComponent("ShinyReferences"),
+              let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return [] }
+        var out: [Ref] = []
+        for u in files where u.pathExtension.lowercased() == "png" {
+            guard let src = CGImageSourceCreateWithURL(u as CFURL, nil), let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { continue }
+            for h in (try? recognizeText(in: img)) ?? [] where h.text.count <= 14 && match(h.text, in: Categories.defaults.rarities) != nil {
+                if chipRingVotes(h, in: img) >= 4, let fp = fingerprint(h, in: img) { out.append(Ref(v: fp, shiny: true)) }
+            }
+        }
+        return out
+    }()
+    static var all: [Ref] { lock.lock(); defer { lock.unlock() }; return builtIn + refs }
+    static var dirty = false, savedAt = Date.distantPast
+    static var url: URL { Categories.dataFolder.appendingPathComponent("shiny-references.json") }
+    static var pictures: URL { Categories.dataFolder.appendingPathComponent("shiny-references", isDirectory: true) }
+    static var counts: (shiny: Int, plain: Int) {
+        lock.lock(); defer { lock.unlock() }
+        let n = refs.filter(\.shiny).count
+        return (n + builtIn.count, refs.count - n)
+    }
+
+    /// Where the chip's colour sits around it: the area from 0.65 chip-widths left to right of centre and
+    /// 2.6 text-heights above and below, averaged into 16 × 12 cells (0 = none of the chip's colour, 1 = bright).
+    /// White text and grey backgrounds count as 0, so the song's name doesn't change the fingerprint.
+    static func fingerprint(_ chip: TextHit, in img: CGImage) -> [Float]? {
+        let W = CGFloat(img.width), H = CGFloat(img.height)
+        let th = chip.box.height * H, tw = chip.box.width * W
+        guard th >= 4, tw >= 6 else { return nil }
+        let q = squash(chip.text)
+        let fallback: Double? = q.contains("uncommon") ? 275 : q.contains("common") ? 125 : q.contains("rare") ? 22 : nil
+        guard let hue = chipHue(chip, in: img) ?? fallback else { return nil }
+        let cx = chip.box.midX * W, cy = (1 - chip.box.midY) * H
+        let x0 = cx - 0.65 * tw, x1 = cx + 0.65 * tw, y0 = cy - 2.6 * th, y1 = cy + 2.6 * th
+        let px = framePixels(img), fw = img.width, fh = img.height
+        var out = [Float](repeating: 0, count: cols * rows)
+        for r in 0..<rows {
+            for c in 0..<cols {
+                var sum: Float = 0, n: Float = 0
+                for sy in 0..<3 {
+                    for sx in 0..<3 {
+                        let x = Int(x0 + (CGFloat(c) + (CGFloat(sx) + 0.5) / 3) / CGFloat(cols) * (x1 - x0))
+                        let y = Int(y0 + (CGFloat(r) + (CGFloat(sy) + 0.5) / 3) / CGFloat(rows) * (y1 - y0))
+                        guard x >= 0, y >= 0, x < fw, y < fh else { continue }
+                        let i = (y * fw + x) * 4
+                        n += 1
+                        guard let (h, sat, v) = hsv(px[i], px[i + 1], px[i + 2]), sat > 0.25 else { continue }
+                        var dh = abs(h - hue); if dh > 180 { dh = 360 - dh }
+                        if dh < 40 { sum += Float(v) }
+                    }
+                }
+                out[r * cols + c] = n > 0 ? sum / n : 0
+            }
+        }
+        return out
+    }
+
+    static func dist(_ a: [Float], _ b: [Float]) -> Float {
+        var d: Float = 0
+        for i in 0..<min(a.count, b.count) { let x = a[i] - b[i]; d += x * x }
+        return d.squareRoot()
+    }
+
+    /// Closest stored shiny and closest stored plain chip.
+    static func nearest(_ fp: [Float], in list: [Ref]) -> (shiny: Float, plain: Float) {
+        var s = Float.infinity, p = Float.infinity
+        for r in list { let d = dist(fp, r.v); if r.shiny { s = min(s, d) } else { p = min(p, d) } }
+        return (s, p)
+    }
+
+    /// Looks like a known shiny: clearly closer to a stored shiny than to any stored plain chip.
+    /// Needs at least 3 stored shinies and 10 plain chips before it says anything.
+    static func looksShiny(_ fp: [Float]) -> Bool {
+        let list = all
+        guard list.lazy.filter(\.shiny).count >= 3, list.lazy.filter({ !$0.shiny }).count >= 10 else { return false }
+        let n = nearest(fp, in: list)
+        return n.shiny < n.plain * 0.8 && n.shiny < 2.2
+    }
+
+    /// Stores a chip the ring check was certain about (not near-duplicates; at most 150 shiny and 300 plain).
+    /// A "plain" chip that already looks like a stored shiny is not stored, so a dim frame can't teach it wrong.
+    static func learn(_ fp: [Float], votes: Int, chip: TextHit, img: CGImage) {
+        let shiny: Bool
+        if votes >= 5 { shiny = true } else if votes == 0 { shiny = false } else { return }
+        _ = builtIn                      // load the built-in pictures outside the lock
+        lock.lock()
+        let n = nearest(fp, in: builtIn + refs)
+        let same = shiny ? n.shiny : n.plain
+        if same < 0.35 || (!shiny && n.shiny < n.plain) { lock.unlock(); return }
+        refs.append(Ref(v: fp, shiny: shiny))
+        let cap = shiny ? 150 : 300
+        if refs.filter({ $0.shiny == shiny }).count > cap, let i = refs.firstIndex(where: { $0.shiny == shiny }) { refs.remove(at: i) }
+        dirty = true
+        let saveNow = Date().timeIntervalSince(savedAt) > 20
+        lock.unlock()
+        if shiny { savePicture(chip, img) }
+        if saveNow { save() }
+    }
+
+    static func save() {
+        lock.lock()
+        guard dirty else { lock.unlock(); return }
+        dirty = false; savedAt = Date()
+        let list = refs
+        lock.unlock()
+        if let d = try? JSONEncoder().encode(list) { try? d.write(to: url, options: .atomic) }
+    }
+
+    /// A small picture of a shiny chip with its glow, for you to look at (newest 60 kept).
+    static func savePicture(_ chip: TextHit, _ img: CGImage) {
+        let W = CGFloat(img.width), H = CGFloat(img.height)
+        let r = CGRect(x: (chip.box.midX - 0.8 * chip.box.width) * W, y: (1 - chip.box.midY) * H - 3 * chip.box.height * H,
+                       width: 1.6 * chip.box.width * W, height: 6 * chip.box.height * H).integral
+            .intersection(CGRect(x: 0, y: 0, width: W, height: H))
+        guard r.width > 4, r.height > 4, let crop = img.cropping(to: r) else { return }
+        try? FileManager.default.createDirectory(at: pictures, withIntermediateDirectories: true)
+        let f = DateFormatter(); f.dateFormat = "yyyyMMdd-HHmmss"
+        let u = pictures.appendingPathComponent("\(f.string(from: Date()))-\(UUID().uuidString.prefix(4)).png")
+        if let dest = CGImageDestinationCreateWithURL(u as CFURL, UTType.png.identifier as CFString, 1, nil) {
+            CGImageDestinationAddImage(dest, crop, nil); CGImageDestinationFinalize(dest)
+        }
+        let files = ((try? FileManager.default.contentsOfDirectory(at: pictures, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension == "png" }.sorted { $0.lastPathComponent > $1.lastPathComponent }
+        for old in files.dropFirst(60) { try? FileManager.default.removeItem(at: old) }
+    }
 }
 
 // MARK: - Shared: songs you can add with "+" (quest page, new offer page)
@@ -779,13 +1027,19 @@ func strayPage(_ hits: [TextHit]) -> String? {
 /// and returns a point a little below it (or above, if there's no room) — never near the bezel.
 func outsidePopupPoint(_ hits: [TextHit], anchor: TextHit? = nil, preferAbove: Bool = false) -> CGPoint {
     let middle = hits.filter { $0.box.midY > 0.15 && $0.box.midY < 0.85 && $0.box.midX > 0.2 && $0.box.midX < 0.8 }
-    let group = anchor.map { a in middle.filter { abs($0.box.midY - a.box.midY) < 0.2 } } ?? middle
+    var group = anchor.map { a in middle.filter { abs($0.box.midY - a.box.midY) < 0.2 } } ?? middle
+    // The popup's own buttons belong to it even when they sit far below the message ("Let's Go!" under the artist picture).
+    if let a = anchor {
+        let buttonWords = ["let's go", "lets go", "let's go!", "ok", "okay", "cancel", "understood", "close", "continue", "sell", "re-roll", "reroll"]
+        group += middle.filter { h in h.box.midY < a.box.midY && buttonWords.contains(h.low.trimmingCharacters(in: .punctuationCharacters)) }
+    }
     guard let lo = group.map(\.box.minY).min(), let hi = group.map(\.box.maxY).max() else { return CGPoint(x: 0.5, y: 0.2) }
     // Popup boxes have ~0.05 of padding around their text and buttons; tap a little beyond that.
     let below = lo - 0.11, above = hi + 0.11
-    if preferAbove && above < 0.87 { return CGPoint(x: 0.5, y: above) }
+    // Never above 0.83: the map's top bar (gems, coins and their "+" buy button) is at about 0.86.
+    if preferAbove && above < 0.83 { return CGPoint(x: 0.5, y: above) }
     if below > 0.14 { return CGPoint(x: 0.5, y: below) }
-    return CGPoint(x: 0.5, y: min(above, 0.85))
+    return CGPoint(x: 0.5, y: min(above, 0.83))
 }
 
 /// Bottom navigation (Map / Trade / Inbox / Profile).
@@ -1038,6 +1292,202 @@ enum EventKind: String, CaseIterable {
 
 struct BotEvent: Identifiable { let id = UUID(); let date: Date; let kind: EventKind; let text: String }
 
+/// A kept card (Epic, Lyrics, any rarity on the keep list, or a shiny) with its picture, saved for good.
+struct ShowcaseItem: Codable, Identifiable, Hashable {
+    var id: String
+    var file: String
+    var title: String
+    var artist: String
+    var rarity: String
+    var genre: String
+    var date: Date
+    var source: String
+    var shiny: Bool
+    var tint: String          // the artwork's main colour, "#RRGGBB"
+    var cardFile: String? = nil   // the whole card as the game showed it
+    var tall: Bool? = nil         // Epic and Moment cards are tall full-art cards, not square art plus a strip
+    /// The artwork square.
+    var url: URL { file.hasPrefix("/") ? URL(fileURLWithPath: file) : Showcase.folder.appendingPathComponent(file) }
+    var cardURL: URL { cardFile.map { Showcase.folder.appendingPathComponent($0) } ?? url }
+    /// Epic and Moment cards fill the whole card with art (title, artist and chips sit on it), about 1 : 1.56.
+    static func isTallRarity(_ r: String) -> Bool { let l = r.lowercased(); return l.hasPrefix("epic") || l.hasPrefix("moment") }
+    var isTall: Bool { tall ?? ShowcaseItem.isTallRarity(rarity) }
+    /// What the showcase shows: the whole tall card, or the artwork square.
+    var displayURL: URL { isTall ? cardURL : url }
+}
+
+/// Showcase pictures live in the data folder (showcase/ + showcase.json), unlike quest-reward pictures,
+/// which are temporary. Newest 400 kept.
+enum Showcase {
+    static var folder: URL { Categories.dataFolder.appendingPathComponent("showcase", isDirectory: true) }
+    static var index: URL { Categories.dataFolder.appendingPathComponent("showcase.json") }
+    static func load() -> [ShowcaseItem] {
+        guard let d = try? Data(contentsOf: index) else { return [] }
+        let dec = JSONDecoder(); dec.dateDecodingStrategy = .secondsSince1970
+        return ((try? dec.decode([ShowcaseItem].self, from: d)) ?? []).filter { FileManager.default.fileExists(atPath: $0.url.path) }
+    }
+    static func write(_ items: [ShowcaseItem]) {
+        let enc = JSONEncoder(); enc.dateEncodingStrategy = .secondsSince1970
+        if let d = try? enc.encode(items) { try? d.write(to: index, options: .atomic) }
+    }
+    /// Saves the artwork square (shown in the showcase) and the whole card as the game showed it, both shrunk.
+    /// Returns the artwork file, the card file and the artwork's main colour.
+    static func savePicture(_ img: CGImage, tall: Bool = false) -> (art: String, card: String, tint: String)? {
+        let W = Double(img.width), H = Double(img.height)
+        if tall {
+            // The full-art card (Epic, Moment) spans most of the screen: keep all of it, title and chips included.
+            guard let card = img.cropping(to: CGRect(x: W * 0.046, y: H * 0.171, width: W * 0.916, height: H * 0.654).integral) else { return nil }
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let f = DateFormatter(); f.dateFormat = "yyyyMMdd-HHmmss"
+            let base = "\(f.string(from: Date()))-\(UUID().uuidString.prefix(6))"
+            guard let c = write(card, maxWidth: 600, name: base + "-card.png") else { return nil }
+            let mid = card.cropping(to: CGRect(x: 0, y: Double(card.height) * 0.1, width: Double(card.width), height: Double(card.height) * 0.55).integral) ?? card
+            return (c, c, artworkTint(mid))
+        }
+        guard let card = img.cropping(to: CGRect(x: W * 0.07, y: H * 0.255, width: W * 0.86, height: H * 0.53).integral),
+              let art = img.cropping(to: CGRect(x: W * 0.158, y: H * 0.308, width: W * 0.684, height: W * 0.684).integral) else { return nil }
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let f = DateFormatter(); f.dateFormat = "yyyyMMdd-HHmmss"
+        let base = "\(f.string(from: Date()))-\(UUID().uuidString.prefix(6))"
+        guard let a = write(art, maxWidth: 480, name: base + ".png"), let c = write(card, maxWidth: 560, name: base + "-card.png") else { return nil }
+        return (a, c, artworkTint(art))
+    }
+    private static func write(_ img: CGImage, maxWidth: Int, name: String) -> String? {
+        let w = min(maxWidth, img.width), h = Int(Double(img.height) * Double(w) / Double(img.width))
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+        guard let small = ctx.makeImage(),
+              let dest = CGImageDestinationCreateWithURL(folder.appendingPathComponent(name) as CFURL, UTType.png.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, small, nil)
+        return CGImageDestinationFinalize(dest) ? name : nil
+    }
+    /// The artwork's main colour: the average of its colourful pixels (the art sits in the card's upper middle).
+    static func artworkTint(_ img: CGImage) -> String {
+        let W = Double(img.width), H = Double(img.height)
+        guard let art = img.cropping(to: CGRect(x: W * 0.05, y: H * 0.05, width: W * 0.9, height: H * 0.9).integral) else { return "#5BD16E" }
+        let px = rgba(art)
+        var r = 0.0, g = 0.0, b = 0.0, n = 0.0
+        for i in stride(from: 0, to: px.count, by: 16) {
+            guard let (_, sat, v) = hsv(px[i], px[i + 1], px[i + 2]), sat > 0.3, v > 0.25 else { continue }
+            r += Double(px[i]); g += Double(px[i + 1]); b += Double(px[i + 2]); n += 1
+        }
+        guard n > 20 else { return "#8B8FA3" }
+        return String(format: "#%02X%02X%02X", Int(r / n), Int(g / n), Int(b / n))
+    }
+}
+
+/// A prize from a seasonal event screen ("Christmas Reward Info": found an Ornament → won 100 coins), kept for good
+/// in the data folder (events/ + event-rewards.json) and shown on the Stats page.
+struct EventReward: Codable, Identifiable, Hashable {
+    var id: String
+    var date: Date
+    var event: String          // "Christmas"
+    var found: String?         // "Ornament"
+    var prize: String          // "100 coins"
+    var amount: Int?
+    var kind: String           // coins / gems / tickets / song / other
+    var file: String?
+    var tint: String = "#E0453A"
+    var url: URL? { file.map { EventRewards.folder.appendingPathComponent($0) } }
+}
+
+enum EventRewards {
+    static var folder: URL { Categories.dataFolder.appendingPathComponent("events", isDirectory: true) }
+    static var index: URL { Categories.dataFolder.appendingPathComponent("event-rewards.json") }
+    static func load() -> [EventReward] {
+        guard let d = try? Data(contentsOf: index) else { return [] }
+        let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
+        return (try? dec.decode([EventReward].self, from: d)) ?? []
+    }
+    static func write(_ items: [EventReward]) {
+        let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601; enc.outputFormatting = [.prettyPrinted]
+        if let d = try? enc.encode(items) { try? d.write(to: index, options: .atomic) }
+    }
+    /// The prize picture (the ornament / box in the middle of the screen), as a square. Returns the file and its colour.
+    static func savePicture(_ img: CGImage) -> (file: String, tint: String)? {
+        let W = Double(img.width), H = Double(img.height), side = W * 0.62
+        guard let sq = img.cropping(to: CGRect(x: W * 0.19, y: H * 0.43 - side / 2, width: side, height: side).integral) else { return nil }
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let w = min(360, sq.width), h = w
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(sq, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let f = DateFormatter(); f.dateFormat = "yyyyMMdd-HHmmss"
+        let name = "\(f.string(from: Date()))-\(UUID().uuidString.prefix(6)).png"
+        guard let small = ctx.makeImage(),
+              let dest = CGImageDestinationCreateWithURL(folder.appendingPathComponent(name) as CFURL, UTType.png.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, small, nil)
+        return CGImageDestinationFinalize(dest) ? (name, Showcase.artworkTint(small)) : nil
+    }
+}
+
+/// An event reward screen, read from its text. Two pages: "You found an Ornament" (Continue), then
+/// "Congratulations! You won 100 coins!" (Collect). Other events of the same shape ("… Reward Info") are read the same way.
+/// "Re-roll with 🎟" on the prize page is never tapped.
+struct EventScreen {
+    enum Page: Equatable { case found(String), won(String), unknown }
+    var event: String
+    var page: Page
+    var button: TextHit?
+
+    static func read(_ hits: [TextHit]) -> EventScreen? {
+        let title = hits.first { $0.box.midY > 0.82 && $0.low.contains("reward info") }
+        let foundHit = hits.first { $0.low.hasPrefix("you found") }
+        let wonHit = hits.first { $0.low.contains("you won") || $0.low.hasPrefix("you got ") || $0.low.hasPrefix("you received") }
+        let congrats = hits.contains { $0.low.hasPrefix("congratulations") }
+        guard title != nil || foundHit != nil || (wonHit != nil && congrats) else { return nil }
+        // A song card ("Collect" under a title, artist and rarity chip) is handled elsewhere.
+        if title == nil && hits.contains(where: { $0.low.hasPrefix("sell for") || $0.low == "trade" && $0.box.midY < 0.15 }) { return nil }
+        var event = "Event"
+        if let t = title {
+            let name = t.text.replacingOccurrences(of: "reward info", with: "", options: .caseInsensitive).trimmingCharacters(in: .whitespaces)
+            if !name.isEmpty { event = name }
+        }
+        // The message can wrap: read the lines from the anchor down to just above the button.
+        func message(from a: TextHit, after key: String) -> String {
+            // Only centred text: the message is centred, while background art and animations sit off to the sides.
+            let lines = hits.filter { $0.box.midY <= a.box.midY + 0.005 && $0.box.midY > a.box.midY - 0.06 && abs($0.box.midX - 0.5) < 0.2 }
+                .sorted { $0.box.midY > $1.box.midY }.map(\.text).joined(separator: " ")
+            var rest = lines
+            if let r = rest.range(of: key, options: .caseInsensitive) { rest = String(rest[r.upperBound...]) }
+            rest = rest.trimmingCharacters(in: CharacterSet.letters.union(.decimalDigits).inverted)
+            for art in ["an ", "a "] where rest.lowercased().hasPrefix(art) { rest = String(rest.dropFirst(art.count)) }
+            return rest.trimmingCharacters(in: .whitespaces)
+        }
+        let low = { (h: TextHit) in h.box.midY < 0.25 && h.box.midY > 0.065 }
+        let page: Page
+        var button: TextHit?
+        let congratsHit = hits.first { $0.low.hasPrefix("congratulations") }
+        if let w = wonHit ?? congratsHit.flatMap({ c in hits.contains { ["collect", "claim"].contains($0.low) } ? c : nil }) {
+            // "You won 100 coins!" (or just "Congratulations!" with the prize on the next line).
+            let key = ["you won", "you got", "you received"].first { w.low.contains($0) } ?? "congratulations"
+            var prize = message(from: w, after: key)
+            if let r = prize.range(of: "you won", options: .caseInsensitive) { prize = String(prize[r.upperBound...]).trimmingCharacters(in: .whitespaces) }
+            page = .won(prize)
+            button = hits.first { low($0) && ["collect", "claim", "continue", "ok"].contains($0.low) }
+        } else if let f = foundHit {
+            page = .found(message(from: f, after: "you found"))
+            button = hits.first { low($0) && ["continue", "next", "open", "ok"].contains($0.low) }
+        } else {
+            page = .unknown
+            button = hits.first { low($0) && ["continue", "collect", "claim"].contains($0.low) }
+        }
+        return EventScreen(event: event, page: page, button: button)
+    }
+
+    static func kind(of prize: String) -> String {
+        let l = prize.lowercased()
+        if l.contains("coin") { return "coins" }
+        if l.contains("gem") || l.contains("diamond") { return "gems" }
+        if l.contains("ticket") || l.contains("re-roll") || l.contains("reroll") { return "tickets" }
+        if l.contains("song") || l.contains("card") || l.contains("drop") { return "song" }
+        return "other"
+    }
+}
+
 struct RewardShot: Identifiable {
     let id = UUID()
     let url: URL
@@ -1053,6 +1503,796 @@ struct RewardShot: Identifiable {
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         return d
     }()
+}
+
+// MARK: - XP tracker
+
+
+/// XP values from Soundmap's "How to gain XPs" list. Song XP only counts for songs collected from a map drop or loot box.
+enum XP {
+    static let quest = 20, newArtist = 20, newTrader = 20, shiny = 300
+    static func song(_ rarity: String, shiny: Bool) -> Int {
+        let r = rarity.lowercased()
+        let base: Int
+        switch true {
+        case r == "common": base = 15
+        case r == "uncommon": base = 30
+        case r == "rare": base = 80
+        case r.hasPrefix("edition"): base = 120
+        case r.hasPrefix("shin"): base = 300
+        case r.hasPrefix("moment"): base = 450
+        case r.hasPrefix("lyric"): base = 600
+        case r.hasPrefix("epic"): base = 800
+        default: base = 0
+        }
+        return shiny ? max(base, XP.shiny) : base
+    }
+}
+
+/// What the Level & Rank screen showed when you uploaded it.
+struct XPSnapshot: Codable, Equatable {
+    var level: Int
+    var xpToLevel: Int           // "189495xp to level up"
+    var progress: Double         // the green bar, 0…1
+    var at: Date
+    /// XP from one level to the next, worked out from what's left and how full the bar is.
+    var levelSize: Int? { progress > 0.02 && progress < 0.98 ? Int((Double(xpToLevel) / (1 - progress)).rounded()) : nil }
+}
+
+struct XPPoint: Codable { var at: Date; var xp: Int }
+
+struct XPGain: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var at: Date
+    var xp: Int
+    var source: String           // Drops / Quests / Trades
+    var detail: String
+}
+
+/// Keeps your level up to date between screenshots by adding the XP of everything the bot does (xp.json in the data folder).
+@MainActor final class XPTracker: ObservableObject {
+    static let shared = XPTracker()
+    static var url: URL { Categories.dataFolder.appendingPathComponent("xp.json") }
+    private struct Saved: Codable {
+        var snapshot: XPSnapshot?; var gained: Int; var bySource: [String: Int]; var recent: [XPGain]; var lastCheck: String?
+        var doubleUntil: Date?; var pro: Bool?
+        var eventXP: Int?; var history: [XPPoint]?
+    }
+
+    @Published private(set) var snapshot: XPSnapshot?
+    @Published private(set) var gained = 0                 // since the screenshot
+    @Published private(set) var bySource: [String: Int] = [:]
+    @Published private(set) var recent: [XPGain] = []
+    @Published private(set) var lastGain: XPGain?
+    /// How close the last estimate was when a new screenshot came in.
+    @Published private(set) var lastCheck: String?
+    /// A Double XP event is on until then (read from the map's "DOUBLE XP HOUR · 08:36:44 Left" banner).
+    @Published private(set) var doubleUntil: Date?
+    /// Soundmap Pro earns 1.3× the free-user XP normally (2.6× during Double XP).
+    @Published var pro = false { didSet { save() } }
+    /// XP gained during the current (or last) Double XP event.
+    @Published private(set) var eventXP = 0
+    /// Total XP gained over time (one point per gain, last 30 days) — for the forecast and the weekly recap.
+    private(set) var history: [XPPoint] = []
+
+    var doubleActive: Bool { (doubleUntil ?? .distantPast) > Date() }
+    var multiplier: Double { (pro ? 1.3 : 1) * (doubleActive ? 2 : 1) }
+    var multiplierText: String { let m = multiplier; return m == m.rounded() ? "\(Int(m))×" : String(format: "%.1f×", m) }
+
+    /// The banner was seen; `left` is its countdown, if it could be read. Returns true when the event just started.
+    @discardableResult func sawDoubleXP(left: TimeInterval?) -> Bool {
+        let wasOn = doubleActive
+        if !wasOn { eventXP = 0 }
+        let until = Date().addingTimeInterval(left ?? 600)       // no countdown read: assume it runs 10 more minutes
+        if left != nil || !wasOn || until > (doubleUntil ?? .distantPast) {
+            if abs(until.timeIntervalSince(doubleUntil ?? .distantPast)) > 20 { doubleUntil = until; save() }
+        }
+        return !wasOn
+    }
+
+    /// "DOUBLE XP HOUR · 08:36:44 Left": nil when there's no banner, otherwise the time left (nil if unreadable).
+    nonisolated static func doubleXPBanner(_ hits: [TextHit]) -> TimeInterval?? {
+        guard let b = hits.first(where: { $0.low.contains("double xp") && !$0.low.contains("event") }) else { return nil }
+        let row = hits.filter { abs($0.box.midY - b.box.midY) < 0.02 }.map(\.text).joined(separator: " ")
+        guard let m = row.range(of: #"(\d{1,3}):(\d{2}):(\d{2})"#, options: .regularExpression) else { return .some(nil) }
+        let p = row[m].split(separator: ":").compactMap { Double($0) }
+        guard p.count == 3 else { return .some(nil) }
+        return .some(p[0] * 3600 + p[1] * 60 + p[2])
+    }
+
+    init() {
+        let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
+        if let d = try? Data(contentsOf: Self.url), let v = try? dec.decode(Saved.self, from: d) {
+            snapshot = v.snapshot; gained = v.gained; bySource = v.bySource; recent = v.recent; lastCheck = v.lastCheck
+            doubleUntil = v.doubleUntil; pro = v.pro ?? false; eventXP = v.eventXP ?? 0; history = v.history ?? []
+        }
+    }
+    private func save() {
+        let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601; enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let d = try? enc.encode(Saved(snapshot: snapshot, gained: gained, bySource: bySource, recent: recent, lastCheck: lastCheck, doubleUntil: doubleUntil, pro: pro,
+                                         eventXP: eventXP, history: history)) {
+            try? d.write(to: Self.url, options: .atomic)
+        }
+    }
+
+    var hasSnapshot: Bool { snapshot != nil }
+    /// XP still needed for the next level (0 once the estimate says you've levelled up).
+    var remaining: Int { max(0, (snapshot?.xpToLevel ?? 0) - gained) }
+    var levelledUp: Bool { snapshot.map { gained >= $0.xpToLevel } ?? false }
+    /// The bar as it should look now.
+    var progress: Double {
+        guard let s = snapshot else { return 0 }
+        guard let size = s.levelSize, size > 0 else { return levelledUp ? 1 : s.progress }
+        return min(1, max(0, 1 - Double(remaining) / Double(size)))
+    }
+    var level: Int? { snapshot.map { levelledUp ? $0.level + 1 : $0.level } }
+
+    /// XP per hour lately: everything gained over the last 7 days (or since the screenshot), divided by the hours that
+    /// passed — idle time included, so it's your real pace. Nil until there's at least an hour of data.
+    var ratePerHour: Double? {
+        guard let s = snapshot else { return nil }
+        let since = max(s.at, Date().addingTimeInterval(-7 * 86400))
+        let hours = Date().timeIntervalSince(since) / 3600
+        let sum = history.filter { $0.at >= since }.reduce(0) { $0 + $1.xp }
+        guard hours >= 1, sum > 0 else { return nil }
+        return Double(sum) / hours
+    }
+    /// "about 3 days" until the next level at the current pace.
+    var forecast: String? {
+        guard !levelledUp, let r = ratePerHour, r > 0 else { return nil }
+        let h = Double(remaining) / r
+        if h < 1 { return "under an hour" }
+        if h < 48 { return "about \(Int(h.rounded())) h" }
+        if h < 24 * 60 { return "about \(Int((h / 24).rounded())) days" }
+        return "over 2 months"
+    }
+    /// XP gained in the last n days (from the history).
+    func gained(days: Int) -> Int { history.filter { $0.at > Date().addingTimeInterval(-Double(days) * 86400) }.reduce(0) { $0 + $1.xp } }
+
+    func add(_ base: Int, _ source: String, _ detail: String) {
+        guard base > 0 else { return }
+        // Soundmap's table is the free-user base: Pro earns 1.3×, and a Double XP event doubles it.
+        let m = multiplier
+        let xp = Int((Double(base) * m).rounded())
+        let g = XPGain(at: Date(), xp: xp, source: source, detail: m == 1 ? detail : "\(detail) · \(multiplierText)")
+        gained += xp; bySource[source, default: 0] += xp
+        if doubleActive { eventXP += xp }
+        let cutoff = Date().addingTimeInterval(-30 * 86400)
+        history = history.filter { $0.at > cutoff } + [XPPoint(at: Date(), xp: xp)]
+        recent.insert(g, at: 0); if recent.count > 40 { recent.removeLast(recent.count - 40) }
+        lastGain = g
+        save()
+    }
+
+    /// A new screenshot replaces the estimate; if it's the same level, says how far off the estimate was.
+    func use(_ s: XPSnapshot) {
+        if let old = snapshot, old.level == s.level {
+            let predicted = max(0, old.xpToLevel - gained)
+            let diff = s.xpToLevel - predicted
+            lastCheck = diff == 0 ? "Last estimate was exact" :
+                "Last estimate was \(abs(diff).formatted()) XP \(diff > 0 ? "too high" : "too low") (\(gained.formatted()) XP tracked)"
+        } else { lastCheck = nil }
+        snapshot = s; gained = 0; bySource = [:]; recent = []; lastGain = nil
+        save()
+    }
+    func forget() { snapshot = nil; gained = 0; bySource = [:]; recent = []; lastGain = nil; lastCheck = nil; save() }
+
+    /// Reads a Level & Rank screenshot: the level, XP to level up and the bar.
+    nonisolated static func read(_ img: CGImage) -> XPSnapshot? {
+        guard let hits = try? recognizeText(in: img) else { return nil }
+        func num(_ t: String) -> Int? {
+            let d = t.filter(\.isNumber); return d.isEmpty || d.count > 9 ? nil : Int(d)
+        }
+        /// The big number just above a label ("218" over "Personal Level").
+        func numberAbove(_ key: String) -> Int? {
+            guard let l = hits.first(where: { $0.low.contains(key) }) else { return nil }
+            return hits.filter { $0.box.midY > l.box.midY && $0.box.midY < l.box.midY + 0.12 && num($0.text) != nil
+                && $0.text.filter(\.isLetter).count <= 1 }
+                .min { $0.box.midY < $1.box.midY }.flatMap { num($0.text) }
+        }
+        guard let level = numberAbove("personal level"),
+              let toGo = hits.first(where: { $0.low.contains("to level up") }), let xp = num(toGo.text.components(separatedBy: "xp").first ?? "")
+        else { return nil }
+        // The bar sits between "Lv. 218" and "Lv. 219": count green against white along its middle row.
+        var progress = 0.5
+        let lv = hits.filter { $0.low.hasPrefix("lv") }.sorted { $0.box.midX < $1.box.midX }
+        if lv.count >= 2, let a = lv.first, let b = lv.last {
+            let W = img.width, H = img.height, px = rgba(img)
+            let y = Int((1 - (a.box.midY + b.box.midY) / 2) * Double(H))
+            let x0 = Int(a.box.maxX * Double(W)) + 4, x1 = Int(b.box.minX * Double(W)) - 4
+            var green = 0, white = 0, lastGreen = x0
+            if y >= 0 && y < H && x1 > x0 {
+                for x in x0..<x1 {
+                    let i = (y * W + x) * 4
+                    let r = Int(px[i]), g = Int(px[i + 1]), bl = Int(px[i + 2])
+                    if g > r + 40 && g > bl + 40 && g > 120 { green += 1; lastGreen = x }
+                    else if r > 200 && g > 200 && bl > 200 { white += 1 }
+                }
+            }
+            if green + white > 20 { progress = Double(green) / Double(green + white); _ = lastGreen }
+        }
+        return XPSnapshot(level: level, xpToLevel: xp, progress: progress, at: Date())
+    }
+}
+
+/// What past quests say about each kind of merge quest ("Merge # uncommon K-Pop songs that start with letter _"):
+/// how often you had the songs. Built from quests.jsonl and kept up to date as the bot plays. Hopeless kinds are
+/// tried last (and, with Trader+, re-rolled straight away instead of being tried first).
+@MainActor final class QuestStats {
+    static let shared = QuestStats()
+    private(set) var stats: [String: (tries: Int, fails: Int)] = [:]
+
+    init() {
+        guard let text = try? String(contentsOf: QuestLog.url, encoding: .utf8) else { return }
+        for line in text.split(separator: "\n") {
+            guard let o = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                  let ev = o["event"] as? String, let q = (o["title"] as? String) ?? (o["quest"] as? String) else { continue }
+            if ev == "done" { add(q, failed: false) }
+            else if ev == "skipped", let why = o["why"] as? String, QuestStats.isNoSongs(why) { add(q, failed: true) }
+        }
+    }
+    static func isNoSongs(_ why: String) -> Bool { why.contains("matching songs") || why.contains("not enough") }
+    /// The quest with its numbers and letters blanked out, so "Merge 3 … letter "F"" and "Merge 5 … letter "T"" count as one kind.
+    nonisolated static func pattern(_ req: String) -> String {
+        var t = req.lowercased()
+        t = t.replacingOccurrences(of: #""[^"]*""#, with: "\"_\"", options: .regularExpression)
+        t = t.replacingOccurrences(of: #"\d+"#, with: "#", options: .regularExpression)
+        t = t.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        return t.trimmingCharacters(in: .whitespaces)
+    }
+    func add(_ req: String, failed: Bool) {
+        guard req.lowercased().hasPrefix("merge") else { return }
+        let k = Self.pattern(req)
+        var v = stats[k] ?? (0, 0); v.tries += 1; if failed { v.fails += 1 }; stats[k] = v
+    }
+    /// Share of past tries without enough songs (nil with fewer than 3 tries).
+    func failRate(_ req: String) -> Double? {
+        guard let v = stats[Self.pattern(req)], v.tries >= 3 else { return nil }
+        return Double(v.fails) / Double(v.tries)
+    }
+    /// Never (or almost never) doable: 5+ tries, 90%+ without the songs.
+    func hopeless(_ req: String) -> (Bool, Int) {
+        guard let v = stats[Self.pattern(req)], v.tries >= 5 else { return (false, 0) }
+        return (Double(v.fails) / Double(v.tries) >= 0.9, v.tries)
+    }
+}
+
+// MARK: - Now playing background
+
+/// Where the now-playing background takes its song from.
+enum MusicSource: String, CaseIterable, Identifiable {
+    case nowPlaying = "Now Playing", appleMusic = "Apple Music", spotify = "Spotify"
+    var id: String { rawValue }
+}
+
+/// Watches what's playing (only while the setting is on) and turns the cover art into a few colours for the
+/// animated background. Music and Spotify are only asked when they're already open — never launched. Nothing is
+/// sent anywhere; for Spotify the cover is downloaded from Spotify's own image server, since that's the only way
+/// to get it.
+@MainActor final class NowPlayingWatcher: ObservableObject {
+    static let shared = NowPlayingWatcher()
+    @Published var enabled = Store.bool("nowPlayingOn", false) { didSet { Store.set(enabled, "nowPlayingOn"); restart() } }
+    @Published var source = MusicSource(rawValue: Store.str("nowPlayingSource", MusicSource.nowPlaying.rawValue)) ?? .nowPlaying {
+        didSet { Store.set(source.rawValue, "nowPlayingSource"); lastKey = ""; restart() }
+    }
+    /// Colours from the current cover, brightest-and-most-colourful first. Empty when nothing is playing.
+    @Published private(set) var colors: [Color] = []
+    @Published private(set) var track = ""
+    @Published private(set) var status = "Off"
+    private var timer: Timer?
+    private var lastKey = ""
+    private var busy = false
+    nonisolated static let queue = DispatchQueue(label: "smt.nowplaying")
+
+    init() { restart() }
+
+    private func restart() {
+        timer?.invalidate(); timer = nil
+        guard enabled else { colors = []; track = ""; status = "Off"; lastKey = ""; return }
+        status = "Looking for music…"
+        poll()
+        timer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { _ in Task { @MainActor in NowPlayingWatcher.shared.poll() } }
+    }
+
+    private func poll() {
+        guard enabled, !busy else { return }
+        busy = true
+        let src = source, known = lastKey
+        Self.queue.async {
+            let r = NowPlayingWatcher.read(src, skipArtFor: known)
+            DispatchQueue.main.async { [self] in
+                busy = false
+                guard enabled, src == source else { return }
+                guard let r else {
+                    if !colors.isEmpty || track.isEmpty == false { withAnimation(.easeInOut(duration: 1.2)) { colors = [] } }
+                    track = ""; lastKey = ""
+                    status = src == .nowPlaying ? "No song in Music or Spotify" : "No song in \(src.rawValue)"
+                    return
+                }
+                track = r.title + (r.artist.isEmpty ? "" : " — \(r.artist)")
+                status = (r.playing ? "Playing: " : "Paused: ") + track
+                guard r.key != lastKey else { return }
+                lastKey = r.key
+                if let img = r.art {
+                    let c = ArtColors.extract(img)
+                    withAnimation(.easeInOut(duration: 1.6)) { colors = c }
+                } else {
+                    // No cover from the player (streamed Apple Music songs don't share theirs): look it up.
+                    let show: @MainActor (CGImage?) -> Void = { img in
+                        guard let img, self.lastKey == r.key else { return }
+                        withAnimation(.easeInOut(duration: 1.6)) { self.colors = ArtColors.extract(img) }
+                    }
+                    if let u = r.artURL { Self.fetch(u, done: show) }
+                    else { Self.lookUpArt(title: r.title, artist: r.artist) { u in if let u { Self.fetch(u, done: show) } } }
+                }
+            }
+        }
+    }
+
+    struct Reading { var key: String; var title: String; var artist: String; var art: CGImage?; var artURL: URL?; var playing = true }
+
+    nonisolated static func running(_ bundle: String) -> Bool {
+        !NSRunningApplication.runningApplications(withBundleIdentifier: bundle).isEmpty
+    }
+
+    /// Runs on `queue`. Returns nil when nothing is playing from that source.
+    nonisolated static func read(_ src: MusicSource, skipArtFor known: String) -> Reading? {
+        switch src {
+        case .appleMusic: return appleMusic(skipArtFor: known)
+        case .spotify: return spotify()
+        case .nowPlaying:
+            let all = [mediaRemote(), appleMusic(skipArtFor: known), spotify()].compactMap { $0 }
+            return all.first(where: \.playing) ?? all.first
+        }
+    }
+
+    nonisolated static func appleMusic(skipArtFor known: String) -> Reading? {
+        guard running("com.apple.Music") else { return nil }
+        let script = """
+        tell application id "com.apple.Music"
+            if player state is stopped then return {}
+            set t to current track
+            set out to {name of t, artist of t, album of t, (player state is playing)}
+            return out
+        end tell
+        """
+        guard let d = runScript(script), d.numberOfItems >= 3 else { return nil }
+        let title = d.atIndex(1)?.stringValue ?? "", artist = d.atIndex(2)?.stringValue ?? ""
+        let key = "music|\(title)|\(artist)|\(d.atIndex(3)?.stringValue ?? "")"
+        let playing = d.numberOfItems >= 4 ? (d.atIndex(4)?.booleanValue ?? true) : true
+        var art: CGImage?
+        if key != known, let a = runScript("""
+            tell application id "com.apple.Music"
+                try
+                    return raw data of artwork 1 of current track
+                end try
+            end tell
+            """), let img = NSImage(data: a.data) {
+            art = img.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        }
+        return Reading(key: key, title: title, artist: artist, art: art, artURL: nil, playing: playing)
+    }
+
+    nonisolated static func spotify() -> Reading? {
+        guard running("com.spotify.client") else { return nil }
+        let script = """
+        tell application id "com.spotify.client"
+            if player state is stopped then return {}
+            set t to current track
+            return {name of t, artist of t, artwork url of t, id of t, (player state is playing)}
+        end tell
+        """
+        guard let d = runScript(script), d.numberOfItems >= 4 else { return nil }
+        let title = d.atIndex(1)?.stringValue ?? "", artist = d.atIndex(2)?.stringValue ?? ""
+        // Only Spotify's own image server.
+        let u = (d.atIndex(3)?.stringValue).flatMap(URL.init(string:)).flatMap { $0.scheme == "https" && ($0.host ?? "").hasSuffix("scdn.co") ? $0 : nil }
+        let playing = d.numberOfItems >= 5 ? (d.atIndex(5)?.booleanValue ?? true) : true
+        return Reading(key: "spotify|\(d.atIndex(4)?.stringValue ?? title)", title: title, artist: artist, art: nil, artURL: u, playing: playing)
+    }
+
+    /// The system's Now Playing (any app). macOS may not share this with other apps; then Music and Spotify are asked.
+    nonisolated static func mediaRemote() -> Reading? {
+        typealias GetInfo = @convention(c) (DispatchQueue, @escaping @convention(block) (NSDictionary?) -> Void) -> Void
+        guard let h = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_LAZY),
+              let sym = dlsym(h, "MRMediaRemoteGetNowPlayingInfo") else { return nil }
+        let get = unsafeBitCast(sym, to: GetInfo.self)
+        let done = DispatchSemaphore(value: 0)
+        var info: NSDictionary?
+        get(DispatchQueue.global()) { d in info = d; done.signal() }
+        guard done.wait(timeout: .now() + 1.5) == .success, let i = info,
+              let title = i["kMRMediaRemoteNowPlayingInfoTitle"] as? String, !title.isEmpty else { return nil }
+        let playing = (i["kMRMediaRemoteNowPlayingInfoPlaybackRate"] as? Double ?? 1) > 0
+        let artist = i["kMRMediaRemoteNowPlayingInfoArtist"] as? String ?? ""
+        let art = (i["kMRMediaRemoteNowPlayingInfoArtworkData"] as? Data).flatMap { NSImage(data: $0)?.cgImage(forProposedRect: nil, context: nil, hints: nil) }
+        return Reading(key: "mr|\(title)|\(artist)", title: title, artist: artist, art: art, artURL: nil, playing: playing)
+    }
+
+    nonisolated static func runScript(_ src: String) -> NSAppleEventDescriptor? {
+        var err: NSDictionary?
+        let d = NSAppleScript(source: src)?.executeAndReturnError(&err)
+        return err == nil ? d : nil
+    }
+
+    /// Finds a song's cover with Apple's public iTunes search (sends only the title and artist). Cached per song.
+    private static var artCache: [String: URL] = [:]
+    static func lookUpArt(title: String, artist: String, done: @escaping @MainActor (URL?) -> Void) {
+        let key = (title + "|" + artist).lowercased()
+        if let u = artCache[key] { done(u); return }
+        var c = URLComponents(string: "https://itunes.apple.com/search")!
+        c.queryItems = [.init(name: "term", value: "\(title) \(artist)"), .init(name: "media", value: "music"),
+                        .init(name: "entity", value: "song"), .init(name: "limit", value: "5")]
+        guard let url = c.url else { done(nil); return }
+        URLSession.shared.dataTask(with: url) { data, _, _ in
+            var found: URL?
+            if let data, let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let res = o["results"] as? [[String: Any]] {
+                // Prefer a result by the same artist; any result otherwise.
+                let pick = res.first { ($0["artistName"] as? String)?.lowercased().contains(artist.lowercased().split(separator: ",").first.map(String.init) ?? artist.lowercased()) ?? false } ?? res.first
+                if let s = pick?["artworkUrl100"] as? String {
+                    found = URL(string: s.replacingOccurrences(of: "100x100bb", with: "600x600bb"))
+                    if let h = found?.host, !h.hasSuffix("mzstatic.com") { found = nil }   // Apple's image server only
+                }
+            }
+            Task { @MainActor in if let f = found { artCache[key] = f }; done(found) }
+        }.resume()
+    }
+
+    nonisolated static func fetch(_ u: URL, done: @escaping @MainActor (CGImage?) -> Void) {
+        URLSession.shared.dataTask(with: u) { data, _, _ in
+            let img = data.flatMap { NSImage(data: $0)?.cgImage(forProposedRect: nil, context: nil, hints: nil) }
+            Task { @MainActor in done(img) }
+        }.resume()
+    }
+}
+
+/// The few colours that make a cover art recognisable: buckets of similar colours, scored by how much of the cover
+/// they fill and how colourful they are, toned down so text stays readable on top.
+enum ArtColors {
+    static func extract(_ img: CGImage) -> [Color] {
+        let n = 32
+        var px = [UInt8](repeating: 0, count: n * n * 4)
+        guard let ctx = CGContext(data: &px, width: n, height: n, bitsPerComponent: 8, bytesPerRow: n * 4,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return [] }
+        ctx.interpolationQuality = .medium
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: n, height: n))
+        struct Bucket { var r = 0.0, g = 0.0, b = 0.0, n = 0.0 }
+        var buckets: [Int: Bucket] = [:]
+        for i in stride(from: 0, to: px.count, by: 4) {
+            let r = Double(px[i]) / 255, g = Double(px[i + 1]) / 255, b = Double(px[i + 2]) / 255
+            let k = Int(r * 5.99) * 36 + Int(g * 5.99) * 6 + Int(b * 5.99)
+            var v = buckets[k] ?? Bucket(); v.r += r; v.g += g; v.b += b; v.n += 1; buckets[k] = v
+        }
+        typealias HSB = (h: Double, s: Double, v: Double, score: Double)
+        var cands: [HSB] = buckets.values.map { b in
+            let c = NSColor(red: b.r / b.n, green: b.g / b.n, blue: b.b / b.n, alpha: 1)
+            var h: CGFloat = 0, s: CGFloat = 0, v: CGFloat = 0
+            c.getHue(&h, saturation: &s, brightness: &v, alpha: nil)
+            let share = b.n / Double(n * n)
+            return (Double(h), Double(s), Double(v), share * (0.25 + Double(s)) * (0.3 + min(Double(v), 0.8)))
+        }
+        cands.sort { $0.score > $1.score }
+        var picked: [HSB] = []
+        for c in cands where picked.count < 4 {
+            // Skip near-duplicates (same hue family and similar brightness).
+            let close = picked.contains { p in
+                let dh = min(abs(p.h - c.h), 1 - abs(p.h - c.h))
+                return (dh < 0.06 || (p.s < 0.15 && c.s < 0.15)) && abs(p.v - c.v) < 0.25
+            }
+            if !close { picked.append(c) }
+        }
+        return picked.map { Color(hue: $0.h, saturation: min($0.s * 1.1, 0.85), brightness: min(max($0.v, 0.25), 0.72)) }
+    }
+}
+
+/// Slowly drifting, blurred colours from the song's cover behind everything. Still when Reduce Motion is on.
+struct NowPlayingBackdrop: View {
+    let colors: [Color]
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var body: some View {
+        let c = (colors + colors + colors).prefix(9).map { $0 }
+        TimelineView(.animation(minimumInterval: 1 / 10, paused: reduceMotion)) { ctx in
+            let t = reduceMotion ? 0 : ctx.date.timeIntervalSinceReferenceDate / 9
+            let w = { (a: Double, b: Double) in Float(0.5 + 0.22 * sin(t * a + b)) }
+            MeshGradient(width: 3, height: 3, points: [
+                [0, 0], [w(0.7, 1), 0], [1, 0],
+                [0, w(0.9, 2)], [w(0.6, 3), w(0.8, 4)], [1, w(0.5, 5)],
+                [0, 1], [w(0.8, 6), 1], [1, 1],
+            ], colors: [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8]])
+        }
+        .overlay(Theme.base.opacity(0.45))      // keeps text and cards readable
+        .ignoresSafeArea()
+    }
+}
+
+// MARK: - Snow theme (until January 1, 2027)
+
+/// The holiday look: pixel snow on top of cards and buttons, a string of lights under the header and light snow
+/// falling behind everything. On by default; switches itself off at midnight on January 1, 2027.
+enum SnowTheme {
+    static let ends: Date = {
+        var c = DateComponents(); c.year = 2027; c.month = 1; c.day = 1
+        return Calendar.current.date(from: c) ?? .distantPast
+    }()
+    static var inSeason: Bool { Date() < ends }
+    static func on(_ setting: Bool) -> Bool { setting && inSeason }
+}
+
+/// Pixel snow lying on a top edge: uneven blocks, rounded off at the ends, with a cold blue shadow underneath.
+struct SnowCap: View {
+    var body: some View {
+        Canvas { ctx, size in
+            let px: CGFloat = 3
+            let cols = Int(size.width / px)
+            guard cols > 4 else { return }
+            let x0 = ((size.width - CGFloat(cols) * px) / 2).rounded()
+            var seed = UInt64(cols) &* 2654435761 &+ 7
+            func rnd() -> Int { seed = seed &* 6364136223846793005 &+ 1442695040888963407; return Int((seed >> 33) % 1000) }
+            // Soft drifts: the height wanders by at most one pixel between runs of 3–9 columns.
+            var heights: [Int] = []
+            var h = 1
+            while heights.count < cols {
+                h = min(3, max(1, h + (rnd() % 3) - 1))
+                heights += Array(repeating: h, count: 3 + rnd() % 7)
+            }
+            for i in 0..<cols { let edge = min(i, cols - 1 - i); if edge < 3 { heights[i] = min(heights[i], 1) } else if edge < 6 { heights[i] = min(heights[i], 2) } }
+            // One solid shape (no seams between columns): runs of equal height become one block.
+            var snow = Path()
+            var i = 0
+            while i < cols {
+                var j = i
+                while j + 1 < cols && heights[j + 1] == heights[i] { j += 1 }
+                let hh = CGFloat(heights[i]) * px
+                snow.addRect(CGRect(x: x0 + CGFloat(i) * px, y: size.height - px - hh, width: CGFloat(j - i + 1) * px + 0.5, height: hh + 0.5))
+                i = j + 1
+            }
+            ctx.fill(snow, with: .color(.white))
+            ctx.fill(Path(CGRect(x: x0, y: size.height - px, width: CGFloat(cols) * px, height: px)), with: .color(Color(red: 0.78, green: 0.86, blue: 1.0)))
+        }
+        .frame(height: 15)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+/// A string of pixel Christmas lights on a dark wire, twinkling slowly (still with Reduce Motion on).
+struct LightString: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    static let colors: [Color] = [Color(hex: "#FF4D5E"), Color(hex: "#C98A2E"), Color(hex: "#6EE07A"), Color(hex: "#5AA8FF"),
+                                  Color(hex: "#C2304A"), Color(hex: "#FFC93C")]
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: reduceMotion ? 3600 : 0.9)) { tl in
+            let tick = reduceMotion ? 0 : Int(tl.date.timeIntervalSinceReferenceDate / 0.9)
+            Canvas { ctx, size in
+                let gap: CGFloat = 44, px: CGFloat = 2.5
+                let n = max(2, Int(size.width / gap))
+                let step = size.width / CGFloat(n)
+                // The wire: a gentle sag between bulbs.
+                var wire = Path()
+                wire.move(to: CGPoint(x: 0, y: 3))
+                for i in 0..<n {
+                    let x0 = CGFloat(i) * step, x1 = x0 + step
+                    wire.addQuadCurve(to: CGPoint(x: x1, y: 3), control: CGPoint(x: (x0 + x1) / 2, y: 9))
+                }
+                ctx.stroke(wire, with: .color(Color(hex: "#1F3A2A")), lineWidth: 1.5)
+                for i in 0..<n {
+                    let cx = CGFloat(i) * step + step / 2
+                    let c = LightString.colors[i % LightString.colors.count]
+                    let lit = (i * 7 + tick) % 5 != 0
+                    let top = 6.0
+                    // glow
+                    if lit {
+                        var g = ctx; g.addFilter(.blur(radius: 5))
+                        g.fill(Path(ellipseIn: CGRect(x: cx - 7, y: top, width: 14, height: 14)), with: .color(c.opacity(0.55)))
+                    }
+                    // socket
+                    ctx.fill(Path(CGRect(x: cx - px, y: top - px, width: px * 2, height: px)), with: .color(Color(hex: "#2C2C2C")))
+                    // bulb: a little pixel heart-ish drop, 3 wide then 2 then 1
+                    let body = lit ? c : c.opacity(0.35)
+                    ctx.fill(Path(CGRect(x: cx - px * 1.5, y: top, width: px * 3, height: px * 2)), with: .color(body))
+                    ctx.fill(Path(CGRect(x: cx - px, y: top + px * 2, width: px * 2, height: px)), with: .color(body))
+                    ctx.fill(Path(CGRect(x: cx - px * 0.5, y: top + px * 3, width: px, height: px)), with: .color(body))
+                    if lit { ctx.fill(Path(CGRect(x: cx - px, y: top + px * 0.5, width: px * 0.8, height: px * 0.8)), with: .color(.white.opacity(0.7))) }
+                }
+            }
+        }
+        .frame(height: 22)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Light pixel snow drifting down behind the cards.
+struct Snowfall: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private struct Flake { var x, speed, size, sway, phase, alpha: Double }
+    private static let flakes: [Flake] = {
+        var seed: UInt64 = 42
+        func r() -> Double { seed = seed &* 6364136223846793005 &+ 1442695040888963407; return Double((seed >> 33) % 10_000) / 10_000 }
+        return (0..<45).map { _ in Flake(x: r(), speed: 14 + r() * 22, size: r() < 0.7 ? 2 : 3, sway: 6 + r() * 14, phase: r() * 6.28, alpha: 0.25 + r() * 0.4) }
+    }()
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1 / 10, paused: reduceMotion)) { tl in
+            let t = reduceMotion ? 0 : tl.date.timeIntervalSinceReferenceDate
+            Canvas(rendersAsynchronously: true) { ctx, size in
+                for (i, f) in Snowfall.flakes.enumerated() {
+                    let h = size.height + 20
+                    let y = (Double(i) * 37.0 + t * f.speed).truncatingRemainder(dividingBy: h) - 10
+                    let x = f.x * size.width + sin(t * 0.6 + f.phase) * f.sway
+                    let s = f.size
+                    ctx.fill(Path(CGRect(x: (x / s).rounded() * s, y: (y / s).rounded() * s, width: s, height: s)), with: .color(.white.opacity(f.alpha)))
+                }
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Puts a snow cap on a rounded shape's top edge while the snow theme is on.
+struct SnowCapModifier: ViewModifier {
+    var radius: CGFloat
+    @AppStorage("snowTheme") private var snowTheme = true
+    @Environment(\.snowCapped) private var alreadyCapped
+    func body(content: Content) -> some View {
+        content
+            .environment(\.snowCapped, true)        // a card inside this one doesn't get a second cap
+            .overlay(alignment: .top) {
+                if SnowTheme.on(snowTheme) && !alreadyCapped {
+                    SnowCap().padding(.horizontal, max(6, radius * 0.6)).offset(y: -12)
+                }
+            }
+    }
+}
+private struct SnowCappedKey: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    var snowCapped: Bool { get { self[SnowCappedKey.self] } set { self[SnowCappedKey.self] = newValue } }
+}
+extension View {
+    func snowCap(_ radius: CGFloat = 18) -> some View { modifier(SnowCapModifier(radius: radius)) }
+}
+
+// MARK: - Phone alerts and backups
+
+/// Sends an alert to your phone through ntfy (the free ntfy app subscribes to a topic name you pick). Nothing is sent
+/// unless you switch it on and enter a topic in Settings → Alerts. A full https:// address works for your own server.
+enum PhoneAlert {
+    static func url(_ topic: String) -> URL? {
+        let t = topic.trimmingCharacters(in: .whitespaces)
+        if t.lowercased().hasPrefix("https://") { return URL(string: t) }
+        let clean = t.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+        return clean.isEmpty ? nil : URL(string: "https://ntfy.sh/\(clean)")
+    }
+    static func send(_ topic: String, _ title: String, _ body: String, done: ((Bool) -> Void)? = nil) {
+        guard let u = url(topic) else { done?(false); return }
+        var req = URLRequest(url: u); req.httpMethod = "POST"; req.timeoutInterval = 15
+        req.setValue(title.data(using: .ascii, allowLossyConversion: true).flatMap { String(data: $0, encoding: .ascii) } ?? "Soundmap", forHTTPHeaderField: "Title")
+        req.setValue("musical_note", forHTTPHeaderField: "Tags")
+        req.httpBody = Data(body.utf8)
+        URLSession.shared.dataTask(with: req) { _, resp, err in
+            let ok = err == nil && ((resp as? HTTPURLResponse)?.statusCode ?? 0) < 300
+            DispatchQueue.main.async { done?(ok) }
+        }.resume()
+    }
+}
+
+/// Zips your data (stats, showcase, XP, artist memory, settings) — not the debug screenshots — into a backup.
+/// Made automatically when the app is updated (newest 5 kept), or any time from Settings → Advanced.
+enum Backup {
+    static var folder: URL {
+        Categories.dataFolder.deletingLastPathComponent().appendingPathComponent("Soundmap Stat Tools Backups", isDirectory: true)
+    }
+    @discardableResult
+    static func make(to dest: URL? = nil) -> URL? {
+        let fm = FileManager.default
+        let data = Categories.dataFolder
+        try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        // Settings live in the app's preferences: put a copy next to the data for the zip.
+        let prefs = data.appendingPathComponent("settings-backup.plist")
+        if let dom = UserDefaults.standard.persistentDomain(forName: Bundle.main.bundleIdentifier ?? "local.soundmaptools") {
+            (dom as NSDictionary).write(to: prefs, atomically: true)
+        }
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd-HHmmss"
+        let out = dest ?? folder.appendingPathComponent("Soundmap Stat Tools \(f.string(from: Date())).zip")
+        try? fm.removeItem(at: out)
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        p.currentDirectoryURL = data
+        p.arguments = ["-r", "-q", "-y", out.path, ".", "-x", "debug/*", "promo/*", "selfcheck/*", "*.DS_Store", "log.txt.old"]
+        do { try p.run(); p.waitUntilExit() } catch { return nil }
+        guard p.terminationStatus == 0 else { return nil }
+        if dest == nil {
+            let all = ((try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [])
+                .filter { $0.pathExtension == "zip" }.sorted { $0.lastPathComponent > $1.lastPathComponent }
+            for old in all.dropFirst(5) { try? fm.removeItem(at: old) }
+        }
+        return out
+    }
+    /// After an update (a different version or build than last launch), back up once, in the background.
+    static func autoIfUpdated() {
+        let v = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?") + "-"
+            + (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?")
+        guard Store.str("lastBackupVersion", "") != v else { return }
+        Store.set(v, "lastBackupVersion")
+        DispatchQueue.global(qos: .utility).async { make() }
+    }
+}
+
+// MARK: - Self-check
+
+/// Re-reads a set of saved game screenshots with the current build and compares what it makes of each one (what the
+/// spend guard refuses, cards, event and Double XP screens, the level screen) against the last accepted results.
+/// Catches a change that breaks screen reading before a live run does. The screenshots are kept in selfcheck/
+/// (copied from debug/, which gets cleared out over time); accepted results in selfcheck-baseline.json.
+enum SelfCheck {
+    struct Result: Identifiable {
+        var id: String { file }
+        let file: String
+        let now: String
+        let before: String?
+        var changed: Bool { before != nil && before != now }
+        var isNew: Bool { before == nil }
+    }
+    static var folder: URL { Categories.dataFolder.appendingPathComponent("selfcheck", isDirectory: true) }
+    static var baselineURL: URL { Categories.dataFolder.appendingPathComponent("selfcheck-baseline.json") }
+    static let keep = 80
+
+    static func baseline() -> [String: String] {
+        (try? JSONDecoder().decode([String: String].self, from: Data(contentsOf: baselineURL))) ?? [:]
+    }
+    static func accept(_ results: [Result]) {
+        var b = baseline()
+        for r in results { b[r.file] = r.now }
+        let files = Set((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [])
+        b = b.filter { files.contains($0.key) }
+        if let d = try? JSONEncoder().encode(b) { try? d.write(to: baselineURL, options: .atomic) }
+    }
+
+    /// Copies screenshots from debug/ that aren't in the set yet (newest first), keeping at most `keep`.
+    static func collect(extra: [URL] = []) {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let have = Set((try? fm.contentsOfDirectory(atPath: folder.path)) ?? [])
+        let debug = ((try? fm.contentsOfDirectory(at: Debug.folder, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension == "png" }.sorted { $0.lastPathComponent > $1.lastPathComponent }
+        for u in extra + debug where !have.contains(u.lastPathComponent) {
+            let n = ((try? fm.contentsOfDirectory(atPath: folder.path)) ?? []).count
+            if n >= keep { break }
+            try? fm.copyItem(at: u, to: folder.appendingPathComponent(u.lastPathComponent))
+        }
+    }
+
+    /// What this build reads from one screenshot, as one line per check.
+    static func signature(_ img: CGImage, cats: Categories, openLabel: String, collectLabel: String) -> String {
+        let hits = (try? recognizeText(in: img)) ?? []
+        var out: [String] = []
+        let blocked = hits.filter { $0.box.midY > 0.065 && $0.box.midY < 0.9 }
+            .compactMap { h in SpendGuard.blockReason(tap: h, hits: hits, image: img, allowCoins: false).map { "\(h.text) → \($0.prefix(40))" } }
+        out.append("guard: " + (blocked.isEmpty ? "nothing refused" : blocked.sorted().joined(separator: " | ")))
+        let sc = Screen(hits: hits, image: img, cats: cats, openLabel: openLabel, collectLabel: collectLabel)
+        if sc.collectButton != nil || sc.openButton != nil {
+            out.append("card: \(sc.title ?? "-") / \(sc.artist ?? "-") / \(sc.rarity ?? "-")\(sc.openButton != nil ? " / open \(sc.openCost.map(String.init) ?? "?")" : "")\(sc.sellButton != nil ? " / sell \(sc.sellValue.map(String.init) ?? "?")" : "")")
+        }
+        if let ev = EventScreen.read(hits) { out.append("event: \(ev.event) \(ev.page) [\(ev.button?.text ?? "-")]") }
+        if let d = XPTracker.doubleXPBanner(hits) { out.append("double xp: \(d.map { "\(Int($0)) s" } ?? "no time")") }
+        if let x = XPTracker.read(img) { out.append("level: \(x.level), \(x.xpToLevel) to go") }
+        return out.joined(separator: "\n")
+    }
+
+    /// Runs the check on every screenshot in the set. `progress` gets (done, total).
+    static func run(cats: Categories, openLabel: String, collectLabel: String, progress: ((Int, Int) -> Void)? = nil) -> [Result] {
+        collect()
+        let base = baseline()
+        let files = ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension == "png" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        var out: [Result] = []
+        for (i, u) in files.enumerated() {
+            progress?(i, files.count)
+            guard let src = CGImageSourceCreateWithURL(u as CFURL, nil), let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { continue }
+            out.append(Result(file: u.lastPathComponent, now: signature(img, cats: cats, openLabel: openLabel, collectLabel: collectLabel),
+                              before: base[u.lastPathComponent]))
+        }
+        progress?(files.count, files.count)
+        return out
+    }
 }
 
 // MARK: - Mac notifications
@@ -1108,7 +2348,19 @@ enum Notify {
 
 // MARK: - Clicking
 
+/// When the bot last sent mouse or keyboard input of its own (to tell it apart from yours).
+nonisolated(unsafe) var lastSyntheticAt = Date.distantPast
+
+/// Seconds since you last moved the mouse, clicked, scrolled or typed — ignoring the bot's own input.
+func userIdleSeconds() -> Double {
+    let types: [CGEventType] = [.mouseMoved, .leftMouseDown, .rightMouseDown, .leftMouseDragged, .scrollWheel, .keyDown, .flagsChanged]
+    let since = types.map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }.min() ?? 999
+    let ours = Date().timeIntervalSince(lastSyntheticAt)
+    return since + 0.03 >= ours ? 999 : since     // the newest event was the bot's own
+}
+
 func click(at p: CGPoint) {
+    lastSyntheticAt = Date()
     let src = CGEventSource(stateID: .hidSystemState)
     CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
     usleep(60_000)
@@ -1117,18 +2369,169 @@ func click(at p: CGPoint) {
     CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
 }
 
+/// How fast the mouse clicks. The pointer jumps straight to the spot (no gliding); these are the only pauses:
+/// after the jump (so the game sees where the pointer is) and between button down and up (so it counts as a tap).
+enum ClickSpeed: String, CaseIterable, Identifiable {
+    case instant = "Instant", quick = "Quick", normal = "Normal"
+    var id: String { rawValue }
+    var moveWait: Int { switch self { case .instant: return 0; case .quick: return 8; case .normal: return 60 } }    // ms
+    var hold: Int { switch self { case .instant: return 12; case .quick: return 25; case .normal: return 70 } }       // ms
+    /// Pause between taps when adding several songs in a row.
+    var burstGap: Int { switch self { case .instant: return 70; case .quick: return 120; case .normal: return 250 } } // ms
+}
+
+/// A click that doesn't freeze the app while it waits: the pointer jumps to the spot, then button down and up.
+func quickClick(at p: CGPoint, _ c: ClickSpeed) async {
+    lastSyntheticAt = Date()
+    defer { lastSyntheticAt = Date() }
+    let src = CGEventSource(stateID: .hidSystemState)
+    CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
+    if c.moveWait > 0 { try? await Task.sleep(for: .milliseconds(c.moveWait)) }
+    let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: p, mouseButton: .left)
+    let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: p, mouseButton: .left)
+    down?.setIntegerValueField(.mouseEventClickState, value: 1)
+    up?.setIntegerValueField(.mouseEventClickState, value: 1)
+    down?.post(tap: .cghidEventTap)
+    try? await Task.sleep(for: .milliseconds(c.hold))
+    up?.post(tap: .cghidEventTap)
+}
+
+/// Taps delivered to iPhone Mirroring while it stays behind your other windows (scrolls and swipes aren't accepted
+/// this way, so those still use the real mouse) — your pointer
+/// never moves. For the instant of each action the game is made the active app without raising its window, its
+/// window is told it has focus, and each event is signed by the window server so the game accepts it. Then your app
+/// gets activation back. Uses private macOS functions (looked up at runtime: if a macOS update removes them,
+/// `available` is false and the bot uses normal clicks).
+enum BackgroundInput {
+    private typealias GetPSN = @convention(c) (pid_t, UnsafeMutableRawPointer) -> Int32
+    private typealias PostRec = @convention(c) (UnsafeRawPointer, UnsafePointer<UInt8>) -> Int32
+    private typealias RecPtr = @convention(c) (CGEvent) -> UnsafeMutableRawPointer?
+    private typealias SetAuth = @convention(c) (CGEvent, AnyObject) -> Void
+    private typealias SetWinLoc = @convention(c) (CGEvent, CGPoint) -> Void
+    private typealias SetField = @convention(c) (CGEvent, UInt32, Int64) -> Void
+    private typealias PostPid = @convention(c) (pid_t, CGEvent) -> Void
+    private typealias GetFront = @convention(c) (UnsafeMutableRawPointer) -> Int32
+    private typealias SetFront = @convention(c) (UnsafeRawPointer, UInt32, UInt32) -> Int32
+    private typealias MsgFn = @convention(c) (AnyClass, Selector, UnsafeMutableRawPointer, Int32, UInt32) -> Unmanaged<AnyObject>?
+
+    private struct Fns {
+        let getPSN: GetPSN, postRec: PostRec, recPtr: RecPtr, setAuth: SetAuth, setWinLoc: SetWinLoc, setField: SetField
+        let postPid: PostPid, getFront: GetFront, setFront: SetFront, msg: MsgFn, cls: AnyClass, sel: Selector
+    }
+    private static let fns: Fns? = {
+        guard let sl = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY),
+              let as_ = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_LAZY),
+              let a = dlsym(as_, "GetProcessForPID"), let b = dlsym(sl, "SLPSPostEventRecordTo"),
+              let c = dlsym(sl, "SLEventRecordPointer"), let d = dlsym(sl, "SLEventSetAuthenticationMessage"),
+              let e = dlsym(sl, "SLEventSetWindowLocation"), let f = dlsym(sl, "SLEventSetIntegerValueField"),
+              let g = dlsym(sl, "SLEventPostToPid"), let h = dlsym(sl, "_SLPSGetFrontProcess"),
+              let i = dlsym(sl, "SLPSSetFrontProcessWithOptions"), let m = dlsym(dlopen(nil, RTLD_LAZY), "objc_msgSend"),
+              let cls = NSClassFromString("SLSEventAuthenticationMessage") else { return nil }
+        let sel = NSSelectorFromString("messageWithEventRecord:pid:version:")
+        guard class_getClassMethod(cls, sel) != nil else { return nil }
+        return Fns(getPSN: unsafeBitCast(a, to: GetPSN.self), postRec: unsafeBitCast(b, to: PostRec.self),
+                   recPtr: unsafeBitCast(c, to: RecPtr.self), setAuth: unsafeBitCast(d, to: SetAuth.self),
+                   setWinLoc: unsafeBitCast(e, to: SetWinLoc.self), setField: unsafeBitCast(f, to: SetField.self),
+                   postPid: unsafeBitCast(g, to: PostPid.self), getFront: unsafeBitCast(h, to: GetFront.self),
+                   setFront: unsafeBitCast(i, to: SetFront.self), msg: unsafeBitCast(m, to: MsgFn.self), cls: cls, sel: sel)
+    }()
+    static var available: Bool { fns != nil }
+    nonisolated(unsafe) private static var number: Int64 = 0
+    nonisolated(unsafe) private static var serial: Int64 = 0
+    nonisolated(unsafe) static var signedCount = 0
+
+    /// One delivery target: the game's process and window, and the window's top-left corner on screen.
+    struct Target { var pid: pid_t; var window: UInt32; var origin: CGPoint }
+
+    private static func psn(_ pid: pid_t) -> ProcessSerialNumber {
+        var p = ProcessSerialNumber(highLongOfPSN: 0, lowLongOfPSN: 0)
+        _ = fns?.getPSN(pid, &p); return p
+    }
+
+    /// Tells the window it has key focus (without raising it).
+    private static func focus(_ t: Target, _ psn: ProcessSerialNumber) {
+        guard let f = fns else { return }
+        var p = psn, wid = t.window
+        for kind: UInt8 in [1, 2] {
+            var b = [UInt8](repeating: 0, count: 0xf8); b[0x04] = 0xf8; b[0x08] = kind; b[0x3a] = 0x10
+            for i in 0x20..<0x30 { b[i] = 0xff }
+            withUnsafeBytes(of: &wid) { for i in 0..<4 { b[0x3c + i] = $0[i] } }
+            _ = withUnsafePointer(to: &p) { f.postRec($0, b) }
+        }
+    }
+
+    /// Builds, signs and sends one event to the game.
+    private static func send(_ e: CGEvent, _ t: Target, at: CGPoint, click: Int64 = 0, newNumber: Bool = true) {
+        guard let f = fns else { return }
+        if newNumber { number += 1 }
+        func set(_ k: UInt32, _ v: Int64) { e.setIntegerValueField(CGEventField(rawValue: k)!, value: v) }
+        set(0, number); set(1, click); set(7, 3)
+        set(51, Int64(t.window)); set(91, Int64(t.window)); set(92, Int64(t.window))
+        if e.type == .leftMouseDown { set(2, 255); set(108, 1) }
+        e.timestamp = UInt64(serial); set(58, serial); f.setField(e, 169, serial)
+        f.setWinLoc(e, CGPoint(x: at.x - t.origin.x, y: at.y - t.origin.y))
+        if let rec = f.recPtr(e), let m = f.msg(f.cls, f.sel, rec, t.pid, 0)?.takeUnretainedValue() { f.setAuth(e, m); signedCount += 1 }
+        lastSyntheticAt = Date()
+        f.postPid(t.pid, e)
+    }
+
+    /// Runs `body` with the game briefly active (window not raised), then gives activation back.
+    private static func withGameActive(_ t: Target, _ body: (ProcessSerialNumber) async -> Void) async {
+        guard let f = fns else { return }
+        serial += 1
+        var prev = ProcessSerialNumber(highLongOfPSN: 0, lowLongOfPSN: 0)
+        _ = f.getFront(&prev)
+        var game = psn(t.pid)
+        let wasFront = prev.highLongOfPSN == game.highLongOfPSN && prev.lowLongOfPSN == game.lowLongOfPSN
+        // Always (even when the game is already in front): this is what points input at the game's window.
+        _ = withUnsafePointer(to: &game) { f.setFront($0, t.window, 0x400) }   // 0x400: no windows raised
+        try? await Task.sleep(for: .milliseconds(20))
+        await body(game)
+        if !wasFront {
+            try? await Task.sleep(for: .milliseconds(40))
+            _ = withUnsafePointer(to: &prev) { f.setFront($0, 0, 0x400) }
+        }
+    }
+
+    nonisolated(unsafe) private static let source = CGEventSource(stateID: .hidSystemState)
+    private static func mouse(_ type: CGEventType, _ p: CGPoint) -> CGEvent {
+        CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: p, mouseButton: .left)!
+    }
+
+    /// An off-screen press first: the window takes it as its "click to focus", so the next input counts.
+    /// The 100 ms pause after it is needed (shorter and the game ignores the input).
+    private static func prime(_ t: Target, _ psn: ProcessSerialNumber, at p: CGPoint) async {
+        send(mouse(.mouseMoved, p), t, at: p)
+        try? await Task.sleep(for: .milliseconds(5))
+        let off = CGPoint(x: -1, y: -1)
+        focus(t, psn); send(mouse(.leftMouseDown, off), t, at: off, click: 1); send(mouse(.leftMouseUp, off), t, at: off, click: 1)
+        try? await Task.sleep(for: .milliseconds(100))
+    }
+
+    static func click(_ t: Target, at p: CGPoint, hold: Int) async {
+        await withGameActive(t) { psn in
+            await prime(t, psn, at: p)
+            focus(t, psn); send(mouse(.leftMouseDown, p), t, at: p, click: 1)
+            try? await Task.sleep(for: .milliseconds(max(hold, 20)))
+            send(mouse(.leftMouseUp, p), t, at: p, click: 1)
+        }
+    }
+
+}
+
 /// Click sent straight to the game process: no cursor movement, game doesn't need to be in front.
 /// Not every app accepts these, so the engine falls back to normal clicks if they're ignored.
-func clickInBackground(at p: CGPoint, pid: pid_t) {
+func clickInBackground(at p: CGPoint, pid: pid_t, hold: Int = 50) async {
     let src = CGEventSource(stateID: .hidSystemState)
     CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: p, mouseButton: .left)?.postToPid(pid)
-    usleep(50_000)
+    try? await Task.sleep(for: .milliseconds(max(hold, 12)))
     CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: p, mouseButton: .left)?.postToPid(pid)
 }
 
 /// Type text into the frontmost app (used for iPhone Mirroring's Search).
 func typeText(_ text: String) {
     for ch in text {
+        lastSyntheticAt = Date()
         var u = Array(String(ch).utf16)
         for down in [true, false] {
             let e = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down)
@@ -1140,6 +2543,7 @@ func typeText(_ text: String) {
 }
 
 func pressKey(_ code: CGKeyCode, flags: CGEventFlags = []) {
+    lastSyntheticAt = Date()
     for down in [true, false] {
         let e = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
         e?.flags = flags
@@ -1148,22 +2552,159 @@ func pressKey(_ code: CGKeyCode, flags: CGEventFlags = []) {
 }
 
 /// Drag with the mouse (screen coordinates).
-func drag(from a: CGPoint, to b: CGPoint) {
+/// With `pid`, the drag goes straight to that app (background mode: your pointer doesn't move).
+func drag(from a: CGPoint, to b: CGPoint, pid: pid_t? = nil) {
     let src = CGEventSource(stateID: .hidSystemState)
-    CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: a, mouseButton: .left)?.post(tap: .cghidEventTap)
+    let send = { (e: CGEvent?) in lastSyntheticAt = Date(); if let pid { e?.postToPid(pid) } else { e?.post(tap: .cghidEventTap) } }
+    send(CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: a, mouseButton: .left))
     for i in 1...12 {
         let t = CGFloat(i) / 12
         let p = CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
-        CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
+        send(CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left))
         usleep(12_000)
     }
-    CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: b, mouseButton: .left)?.post(tap: .cghidEventTap)
+    send(CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: b, mouseButton: .left))
 }
 
 /// The phone's home screen (Soundmap got closed).
 func isHomeScreen(_ hits: [TextHit]) -> Bool {
     let apps = ["facetime", "photos", "camera", "settings", "app store", "calendar", "maps", "wallet", "notes", "reminders", "clock", "weather", "messages", "phone", "safari", "mail", "music"]
     return hits.filter { apps.contains($0.low) }.count >= 4
+}
+
+// MARK: - Spend guard (nothing that costs gems, diamonds or money is ever tapped)
+
+enum SpendGuard {
+    /// Words that mean a button or screen costs something. Matched as whole words.
+    static let spendWords = ["buy", "purchase", "purchases", "spend", "pay", "gems", "diamonds", "diamond", "shop", "store",
+                             "upgrade", "premium", "subscribe", "subscription", "unlock for", "get for", "price", "bundle",
+                             "boost for", "best value", "most popular", "free trial", "loot box", "lootbox", "loot", "chest for"]
+    /// Apple's payment sheet and shop screens: everything on screen is off limits.
+    static let shopScreen = ["double click to pay", "double-click to pay", "confirm with side button", "in-app purchase",
+                             "app store", "apple account", "restore purchases", "not enough gems", "not enough diamonds",
+                             "get more gems", "get more diamonds", "buy gems", "buy diamonds"]
+    /// Always safe: these only back out of something.
+    static let cancelWords = ["x", "close", "cancel", "not now", "no thanks", "maybe later", "<"]
+    /// Safe only when the popup they belong to isn't asking you to pay ("Buy … for 💎40?" → OK would buy it).
+    static let okWords = ["ok", "okay", "done", "continue", "yes", "confirm"]
+
+    static func hasWord(_ text: String, _ w: String) -> Bool {
+        let t = " " + text.lowercased().map { $0.isLetter || $0.isNumber ? String($0) : " " }.joined() + " "
+        return t.contains(" " + w + " ")
+    }
+    /// A real price has cents ("$4.99", "£7.99", "4,99 EUR"): song titles like "$100 Bill" don't count, and neither do
+    /// coin amounts with a thousands comma ("$2,000" is the market's coin floor price with its coin read as "$").
+    static func price(_ text: String) -> Bool {
+        text.range(of: #"[$€£¥₹]\s?\d+[.,]\d\d(?!\d)|\d+[.,]\d\d\s?(usd|eur|gbp)\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+    /// A number with a gem/diamond icon (or a coin icon, when coins aren't allowed) on its left.
+    static func costIcon(_ h: TextHit, _ img: CGImage, allowCoins: Bool) -> String? {
+        guard h.text.range(of: #"^\D{0,3}\d[\d,\.]*[kK]?$"#, options: .regularExpression) != nil, h.box.midY < 0.85,
+              h.text.prefix(while: { !$0.isNumber }).filter(\.isLetter).count <= 1 else { return nil }   // "BIG30" is an artist, not 🪙30
+        switch icon(leftOf: h, in: img) {
+        case .diamond?: return "“\(h.text)” has a gem/diamond icon"
+        case .coin? where !allowCoins: return "“\(h.text)” has a coin icon (coins are only spent in Drops mode)"
+        default: return nil
+        }
+    }
+
+    /// nil = safe to tap. Otherwise a short reason (starting with "shop" when the whole screen is a shop/payment screen).
+    static func blockReason(tap: TextHit, hits: [TextHit], image: CGImage?, allowCoins: Bool) -> String? {
+        let y = tap.box.midY
+        let tapText = tap.text.lowercased().trimmingCharacters(in: .whitespaces)
+        let lucky = hits.contains { $0.low.contains("lucky quest") || $0.low.contains("gem for you") }
+        // "Are you sure to quicksell this song for coins?" — selling earns coins, so its coin amount isn't a cost.
+        // Gems or a price on it still block.
+        let quicksell = hits.contains { $0.low.contains("quicksell") || $0.low.contains("quick sell") }
+            && hits.contains { $0.low.contains("for coins") }
+        let coinsOK = allowCoins || quicksell
+        // Whole-screen: payment sheet / shop. Only closing it is allowed, and the bot leaves even that to you.
+        if isHomeScreen(hits) { return tapText == "app store" ? "that's the App Store" : nil }   // reopening Soundmap
+        // The market's "Floor price 🪙2,000" is coins, and it's only shown, never paid from that screen.
+        let floor = hits.filter { $0.low.contains("floor price") }
+        let isFloor: (TextHit) -> Bool = { h in floor.contains { abs($0.box.midY - h.box.midY) < 0.02 } }
+        if let s = hits.first(where: { h in shopScreen.contains { h.low.contains($0) } || (price(h.text) && !isFloor(h)) }) {
+            return "shop or payment screen (“\(s.text)”)"
+        }
+        if cancelWords.contains(tapText) || tapText == "soundmap" { return nil }   // backing out / reopening the game
+        // Screens full of names (song lists, the quest list): titles and artists such as "Diamonds", "Pay Phone" or
+        // "Shop Boyz" are not buttons, so only prices and gem/coin icons count there.
+        let nameScreen = hits.contains { $0.low == "filters" || $0.low.contains("sell selected") || $0.low.contains("more songs to")
+            || $0.low.contains("add a new quest") }
+        // The button being tapped plus everything on its row: a row like "Shiny Loot Box … 💎 40" is one button.
+        let near = hits.filter { abs($0.box.midY - y) < max(0.022, $0.box.height) } + (tap.text.isEmpty ? [] : [tap])
+        for h in near {
+            if lucky && (h.low.contains("gem") || h.low == "continue") { continue }   // claiming a free lucky gem
+            if h.low.hasPrefix("sell") { continue }                                     // selling is its own setting
+            if !nameScreen, let w = spendWords.first(where: { hasWord(h.text, $0) }) { return "“\(h.text)” looks like it costs something (\(w))" }
+            if price(h.text) { return "“\(h.text)” is a price" }
+        }
+        let freeRow = near.contains { $0.low.hasPrefix("sell") || $0.low.hasPrefix("open drop") }
+        if let img = image, !freeRow {
+            for h in near { if let why = costIcon(h, img, allowCoins: coinsOK) { return why } }
+        }
+        // A popup asking to confirm a cost: its message sits just above the buttons ("Buy Shiny Loot Box for 💎 40?").
+        // Only the question's own lines are read (not song titles listed on the screen behind it).
+        let above = hits.filter { $0.box.midY > y + 0.01 && $0.box.midY < y + 0.3 && $0.box.midX > 0.15 && $0.box.midX < 0.85 }
+        let questions = above.filter { h in ["are you sure", "confirm", "do you want", "would you like"].contains { h.low.contains($0) } }
+        let message: [TextHit] = !questions.isEmpty
+            ? above.filter { h in questions.contains { abs($0.box.midY - h.box.midY) < 0.06 } }
+            : okWords.contains(tapText) ? above.filter { $0.box.midY < y + 0.15 } : []
+        do {
+            for h in message where !(lucky && h.low.contains("gem")) {
+                if h.low.contains("sell") { continue }
+                if let w = ["buy", "purchase", "spend", "pay", "gems", "diamonds", "loot box", "unlock for", "upgrade", "subscribe"]
+                    .first(where: { hasWord(h.text, $0) }) { return "the popup asks to \(w) (“\(h.text)”)" }
+                if price(h.text) { return "the popup shows a price (“\(h.text)”)" }
+                if let img = image, !freeRow, let why = costIcon(h, img, allowCoins: coinsOK) { return "the popup: \(why)" }
+            }
+        }
+        return nil
+    }
+}
+
+/// The last few game frames, kept in memory and written to debug/ when something goes wrong
+/// (a refused purchase tap, the game closing, the bot getting lost), so you can see what led up to it.
+enum Blackbox {
+    private static let lock = NSLock()
+    private static var frames: [(Date, CGImage, [TextHit])] = []
+    private static var savedAt: [String: Date] = [:]
+    /// Keeps its own half-size copy: the captured frame belongs to the screen feed, which has only a few
+    /// buffers. Holding 10 of them starved the feed and froze the bot on an old picture.
+    static func add(_ img: CGImage, _ hits: [TextHit]) {
+        lock.lock()
+        let same = frames.last.map { $0.2.map(\.text) == hits.map(\.text) } ?? false
+        lock.unlock()
+        guard !same, let copy = halfSizeCopy(img) else { return }
+        lock.lock(); defer { lock.unlock() }
+        frames.append((Date(), copy, hits)); if frames.count > 10 { frames.removeFirst() }
+    }
+    static func halfSizeCopy(_ img: CGImage) -> CGImage? {
+        let w = max(1, img.width / 2), h = max(1, img.height / 2)
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.interpolationQuality = .medium
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return ctx.makeImage()
+    }
+    static func save(label: String) {
+        lock.lock()
+        let fs = frames
+        let recent = savedAt[label].map { Date().timeIntervalSince($0) < 60 } ?? false
+        if !recent { savedAt[label] = Date() }
+        lock.unlock()
+        guard !fs.isEmpty, !recent else { return }
+        Task.detached(priority: .utility) { write(fs, label: label) }
+    }
+    private static func write(_ fs: [(Date, CGImage, [TextHit])], label: String) {
+        let f = DateFormatter(); f.dateFormat = "yyyyMMdd-HHmmss"
+        let dir = Debug.folder.appendingPathComponent("\(f.string(from: Date()))-\(label)-lead-up")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        for (i, fr) in fs.enumerated() {
+            let t = DateFormatter(); t.dateFormat = "HHmmss"
+            _ = Debug.snapshot(fr.1, hits: fr.2, label: String(format: "%02d-%@", i, t.string(from: fr.0)), in: dir)
+        }
+    }
 }
 
 // MARK: - Saved settings
@@ -1199,10 +2740,13 @@ final class FrameFeed: NSObject, SCStreamOutput, SCStreamDelegate {
     private let queue = DispatchQueue(label: "soundmaptools.feed")
     private let lock = NSLock()
     private var frame: CGImage?
+    private var frameAt = Date.distantPast
     private var windowID: CGWindowID = 0
     private var size: CGSize = .zero
 
     var latest: CGImage? { lock.lock(); defer { lock.unlock() }; return frame }
+    /// Seconds since the feed last delivered a frame (the stream only sends one when the window changes).
+    var age: TimeInterval { lock.lock(); defer { lock.unlock() }; return Date().timeIntervalSince(frameAt) }
 
     func ensure(for win: SCWindow) async throws {
         if stream != nil, windowID == win.windowID, size == win.frame.size { return }
@@ -1215,7 +2759,7 @@ final class FrameFeed: NSObject, SCStreamOutput, SCStreamDelegate {
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: 20)
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
         cfg.showsCursor = false
-        cfg.queueDepth = 3
+        cfg.queueDepth = 6         // room for the frames the bot holds on to (the last read, the pixel cache)
         let s = SCStream(filter: filter, configuration: cfg, delegate: self)
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         try await s.startCapture()
@@ -1235,7 +2779,7 @@ final class FrameFeed: NSObject, SCStreamOutput, SCStreamDelegate {
         var img: CGImage?
         VTCreateCGImageFromCVPixelBuffer(pb, options: nil, imageOut: &img)
         guard let img else { return }
-        lock.lock(); frame = img; lock.unlock()
+        lock.lock(); frame = img; frameAt = Date(); lock.unlock()
     }
 
     func stream(_ s: SCStream, didStopWithError error: Error) {
@@ -1254,6 +2798,157 @@ struct Pull: Codable {
     var artist: String
     var sell: Int?
     var action: String      // "collected" or "sold"
+}
+
+/// One run, written when it stops (runs.jsonl next to the log).
+struct RunSummary: Codable, Identifiable {
+    var start: Date, end: Date
+    var mode: String
+    var quests = 0, merged = 0, trades = 0, offers = 0, rerolls = 0, sold = 0, soldCoins = 0, spent = 0
+    var shinies = 0, popups = 0, tapFixes = 0
+    var why = ""
+    var pulls: Int? = nil          // drops pulled (older runs don't have it)
+    /// Run health: misread screens, unknown screens, refused taps, times it recovered by itself (older runs: nil).
+    var misreads: Int? = nil, unknown: Int? = nil, refused: Int? = nil, recovered: Int? = nil
+    /// 100 = a clean run. Each problem costs points, scaled per hour so long runs aren't punished for being long.
+    var health: Int? {
+        guard let m = misreads, let u = unknown, let r = refused, let c = recovered else { return nil }
+        let hours = max(1, duration / 3600)
+        return max(0, min(100, 100 - Int((Double(m * 2 + u * 4 + r * 8 + c * 3) / hours).rounded())))
+    }
+    var healthText: String? {
+        guard let h = health else { return nil }
+        var bits: [String] = []
+        if let m = misreads, m > 0 { bits.append("\(m) misread\(m == 1 ? "" : "s")") }
+        if let u = unknown, u > 0 { bits.append("\(u) unknown screen\(u == 1 ? "" : "s")") }
+        if let r = refused, r > 0 { bits.append("\(r) refused tap\(r == 1 ? "" : "s")") }
+        if let c = recovered, c > 0 { bits.append("\(c) recover\(c == 1 ? "y" : "ies")") }
+        return "Health \(h)" + (bits.isEmpty ? " · clean run" : " · " + bits.joined(separator: ", "))
+    }
+    var id: Date { start }
+    var duration: TimeInterval { end.timeIntervalSince(start) }
+    var durationText: String {
+        let m = Int(duration / 60)
+        return m >= 60 ? "\(m / 60) h \(m % 60) min" : m > 0 ? "\(m) min" : "\(Int(duration)) s"
+    }
+    var perHour: Int { duration > 60 ? Int(Double(quests) / duration * 3600) : 0 }
+    /// The non-zero numbers, in a fixed order.
+    var parts: [(String, Int)] {
+        [("drops pulled", pulls ?? 0), ("coins spent", spent),
+         ("quests", quests), ("songs merged", merged), ("trades", trades), ("offers posted", offers), ("re-rolls", rerolls),
+         ("sold", sold), ("shinies", shinies), ("popups handled", popups), ("tap fixes", tapFixes)].filter { $0.1 > 0 }
+    }
+    var line: String {
+        let p = parts.map { "\($0.1) \($0.0)" }
+        return "\(durationText) · " + (p.isEmpty ? "nothing done" : p.joined(separator: " · ")) + (health.map { " · health \($0)" } ?? "")
+    }
+}
+
+enum Runs {
+    static var url: URL { Categories.fileURL.deletingLastPathComponent().appendingPathComponent("runs.jsonl") }
+    static func load() -> [RunSummary] {
+        guard let s = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        let dec = JSONDecoder()
+        return s.split(separator: "\n").compactMap { try? dec.decode(RunSummary.self, from: Data($0.utf8)) }.suffix(200)
+    }
+    static func append(_ r: RunSummary) {
+        guard var line = try? JSONEncoder().encode(r) else { return }
+        line.append(0x0A)
+        if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(line); try? h.close() }
+        else { try? line.write(to: url) }
+    }
+}
+
+/// Lifetime totals at the start and end of each day; a day's numbers are end − start.
+struct DayStat: Codable {
+    var start: [Int]
+    var end: [Int]
+    func value(_ i: Int) -> Int { i < end.count && i < start.count ? max(0, end[i] - start[i]) : 0 }
+}
+
+enum DayStats {
+    static let metrics = ["Quests", "Songs merged", "Trades", "Offers", "Re-rolls", "Sold"]
+    static func key(_ d: Date) -> String { let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; return f.string(from: d) }
+    static func load() -> [String: DayStat] {
+        guard let data = Store.d.data(forKey: "dayStats") else { return [:] }
+        return (try? JSONDecoder().decode([String: DayStat].self, from: data)) ?? [:]
+    }
+    static func save(_ days: [String: DayStat]) {
+        let keep = days.keys.sorted().suffix(90)
+        let trimmed = days.filter { keep.contains($0.key) }
+        if let data = try? JSONEncoder().encode(trimmed) { Store.set(data, "dayStats") }
+    }
+}
+
+/// What the bot has learned about each artist's catalog (artists.json next to the log), so it remembers between runs
+/// which artists are full or only a couple of songs from full — and keeps selling their rewards to stay that way.
+struct ArtistNote: Codable {
+    var name: String
+    /// Songs of room the bot made by selling (the catalog is this many songs from full). nil = not known.
+    var room: Int?
+    var fullSeen: Date?
+    var fullCount = 0
+    var soldFromCollection = 0
+    var rewardsSold = 0
+    var rewardsKept = 0
+    var questsDone = 0
+    var noSellableAt: Date?
+    var updated = Date()
+}
+
+@MainActor final class ArtistBook {
+    static let shared = ArtistBook()
+    static var url: URL { Categories.fileURL.deletingLastPathComponent().appendingPathComponent("artists.json") }
+    private(set) var notes: [String: ArtistNote] = [:]
+    init() {
+        let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
+        if let d = try? Data(contentsOf: Self.url), let n = try? dec.decode([String: ArtistNote].self, from: d) { notes = n }
+    }
+    private func save() {
+        let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601; enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let d = try? enc.encode(notes) { try? d.write(to: Self.url, options: .atomic) }
+    }
+    private func edit(_ artist: String, _ f: (inout ArtistNote) -> Void) {
+        let k = squash(artist); guard !k.isEmpty, artist != "Current quest" else { return }
+        var n = notes[k] ?? ArtistNote(name: artist)
+        f(&n); n.updated = Date(); notes[k] = n; save()
+    }
+    func note(_ artist: String) -> ArtistNote? { notes[squash(artist)] }
+    /// "No track found": every song of theirs is collected.
+    func catalogFull(_ a: String) { edit(a) { $0.fullSeen = Date(); $0.fullCount += 1; $0.room = 0 } }
+    /// Sold n songs from their collection: they're n songs from full again.
+    func madeRoom(_ a: String, _ n: Int) { edit(a) { $0.room = n; $0.soldFromCollection += n; $0.noSellableAt = nil } }
+    /// A reward sold straight away keeps the room as it was.
+    func rewardSold(_ a: String) { edit(a) { $0.rewardsSold += 1 } }
+    /// A reward kept fills one of the free spots. Returns the room left (nil = not tracked).
+    @discardableResult func rewardKept(_ a: String) -> Int? {
+        guard note(a) != nil else { return nil }
+        var left: Int?
+        edit(a) { $0.rewardsKept += 1; if let r = $0.room { $0.room = max(0, r - 1); left = $0.room } }
+        return left
+    }
+    func questDone(_ a: String) { guard note(a) != nil else { return }; edit(a) { $0.questsDone += 1 } }
+    func noSellable(_ a: String) { edit(a) { $0.noSellableAt = Date() } }
+    /// Full, or two songs or fewer from full: their quest rewards should be sold to keep the quests going.
+    func nearFull(_ a: String) -> Bool {
+        guard let n = note(a) else { return false }
+        return n.fullSeen != nil || (n.room ?? 99) <= 2
+    }
+    var nearFullCount: Int { notes.values.filter { $0.fullSeen != nil || ($0.room ?? 99) <= 2 }.count }
+    func forget() { notes = [:]; save() }
+}
+
+/// One line per quest event (quests.jsonl next to the log): what was tried, what happened and why — data the bot
+/// (and you) can look back on.
+enum QuestLog {
+    static var url: URL { Categories.fileURL.deletingLastPathComponent().appendingPathComponent("quests.jsonl") }
+    static func add(_ fields: [String: Any]) {
+        var f = fields; f["t"] = Int(Date().timeIntervalSince1970)
+        guard JSONSerialization.isValidJSONObject(f), var line = try? JSONSerialization.data(withJSONObject: f, options: [.sortedKeys]) else { return }
+        line.append(0x0A)
+        if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(line); try? h.close() }
+        else { try? line.write(to: url) }
+    }
 }
 
 enum History {
@@ -1295,17 +2990,26 @@ enum Phase: Equatable {
     case selling(since: Date, tries: Int)       // clicked Sell, waiting for it to close
 }
 
+/// When a Drops run ends by itself.
+enum DropStop: String, CaseIterable, Identifiable {
+    case never = "Never", pulls = "After X pulls", cooldown = "When the cooldown ends"
+    var id: String { rawValue }
+    var short: String { switch self { case .never: return "Never"; case .pulls: return "After X pulls"; case .cooldown: return "Cooldown ends" } }
+}
+
 enum CooldownSource: String, CaseIterable { case game = "Game hourglass (read from screen)", counters = "My Epic / Lyrics counters" }
 
 // MARK: - Speed
 
 /// How patient the bot is with the game. Every tap waits for the game to react, then for the screen to hold still.
 enum Speed: String, CaseIterable, Identifiable {
-    case fast = "Fast", balanced = "Balanced", patient = "Patient"
+    case rapid = "Rapid", fast = "Fast", balanced = "Balanced", patient = "Patient"
     var id: String { rawValue }
-    var afterTap: Double { switch self { case .fast: return 0.15; case .balanced: return 0.35; case .patient: return 0.7 } }
-    var reactWait: Double { switch self { case .fast: return 0.8; case .balanced: return 1.5; case .patient: return 2.5 } }
-    var still: Double { switch self { case .fast: return 0.15; case .balanced: return 0.4; case .patient: return 0.8 } }
+    var afterTap: Double { switch self { case .rapid: return 0.06; case .fast: return 0.15; case .balanced: return 0.35; case .patient: return 0.7 } }
+    var reactWait: Double { switch self { case .rapid: return 0.5; case .fast: return 0.8; case .balanced: return 1.5; case .patient: return 2.5 } }
+    var still: Double { switch self { case .rapid: return 0.08; case .fast: return 0.15; case .balanced: return 0.4; case .patient: return 0.8 } }
+    /// Pause after a tap before the next read.
+    var settleMs: Int { switch self { case .rapid: return 35; case .fast: return 60; case .balanced: return 90; case .patient: return 150 } }
 }
 
 // MARK: - Keyboard shortcuts
@@ -1408,6 +3112,54 @@ final class Hotkeys {
 
 @MainActor
 final class Engine: ObservableObject {
+    static let shared = Engine()
+    @Published var runs: [RunSummary] = Runs.load()
+    @Published var showcase: [ShowcaseItem] = Showcase.load()
+    @Published var eventRewards: [EventReward] = EventRewards.load()
+    var knownArtists: Set<String>?
+    var lastDetailTitle = ""
+    var lastHopelessNote = ""
+    var balanceSuspect: Int?
+    // Run health (reset on Start)
+    var healthMisreads = 0, healthUnknown = 0, healthRefused = 0, healthRecovered = 0
+    /// After a refused tap paused the run: when the bot tries to close the screen and carry on by itself.
+    var autoRecoverAt: Date?
+    var recoveries: [Date] = []
+    @Published var autoRecover = Store.bool("autoRecover", true) { didSet { Store.set(autoRecover, "autoRecover") } }
+    var eventFound: (event: String, item: String, at: Date)?
+    var eventSeenAt = Date.distantPast
+    var dropOpenedAt = Date.distantPast
+    private var eventPressAt = Date.distantPast
+    private var eventUnknownSince: Date?
+    private var eventPicture: (file: String, tint: String)?
+    @Published var days: [String: DayStat] = DayStats.load()
+    @Published var stopAfterQuests = Store.int("stopAfterQuests", 0) { didSet { Store.set(stopAfterQuests, "stopAfterQuests") } }
+    @Published var startAtOn = Store.bool("startAtOn", false) { didSet { Store.set(startAtOn, "startAtOn") } }
+    /// Which mode a scheduled start uses: "dashboard" (whatever's chosen there), "quests" or "drops".
+    @Published var scheduleMode = Store.str("scheduleMode", "dashboard") { didSet { Store.set(scheduleMode, "scheduleMode") } }
+    /// During Double XP: "keep" the current mode, or switch to "quests" or "drops" (Drops spends coins) and back after.
+    @Published var doubleXPSwitch = Store.str("doubleXPSwitch", "keep") { didSet { Store.set(doubleXPSwitch, "doubleXPSwitch") } }
+    var modeBeforeDoubleXP: Mode?
+    var doubleWasOn = false
+    /// Sell plain Rares from an artist's collection when they have no Common/Uncommon to spare. Off unless you switch it on.
+    @Published var sellRaresFromCollection = Store.bool("sellRaresFromCollection", false) {
+        didSet {
+            Store.set(sellRaresFromCollection, "sellRaresFromCollection")
+            // Artists skipped for having nothing to sell get another go.
+            if sellRaresFromCollection {
+                for (k, n) in ArtistBook.shared.notes where n.noSellableAt != nil { completeArtists.remove(k) }
+            }
+        }
+    }
+    @Published var startAtHour = Store.int("startAtHour", 1) { didSet { Store.set(startAtHour, "startAtHour") } }
+    @Published var stopAtOn = Store.bool("stopAtOn", false) { didSet { Store.set(stopAtOn, "stopAtOn") } }
+    @Published var stopAtHour = Store.int("stopAtHour", 7) { didSet { Store.set(stopAtHour, "stopAtHour") } }
+    @Published var menuBarIcon = Store.bool("menuBarIcon", true) { didSet { if oldValue != menuBarIcon { Store.set(menuBarIcon, "menuBarIcon") } } }
+    var lastScheduleAction = Store.str("lastScheduleAction", "")
+    struct UpdateInfo { let version: String; let url: URL }
+    @Published var updateAvailable: UpdateInfo?
+    @Published var checkUpdates = Store.bool("checkUpdates", true) { didSet { Store.set(checkUpdates, "checkUpdates") } }
+    @Published var updateStatus = ""
     @Published var cats = Categories.load()
 
     // Settings (saved between launches)
@@ -1417,6 +3169,26 @@ final class Engine: ObservableObject {
     @Published var maxCost = Store.int("maxCost", 500) { didSet { Store.set(maxCost, "maxCost") } }
     @Published var budget = Store.int("budget", 5_000) { didSet { Store.set(budget, "budget") } }
     @Published var maxDrops = Store.int("maxDrops", 0) { didSet { Store.set(maxDrops, "maxDrops") } }
+    /// How a Drops run ends: never, after X pulls, or when the game's hourglass cooldown runs out (X is then filled
+    /// in from the hourglass and kept up to date while it counts down).
+    @Published var dropStop = DropStop(rawValue: Store.str("dropStop", "")) ?? (Store.int("maxDrops", 0) > 0 ? .pulls : .never) {
+        didSet {
+            Store.set(dropStop.rawValue, "dropStop")
+            if dropStop == .cooldown, let c = gameCooldown, c > 0 { maxDrops = c }
+            if dropStop == .pulls, maxDrops == 0 { maxDrops = 50 }
+        }
+    }
+    /// Never spend below this many coins (0 = off).
+    @Published var keepCoins = Store.int("keepCoins", 0) { didSet { Store.set(keepCoins, "keepCoins") } }
+    /// End a Drops run after this many minutes (0 = off).
+    @Published var dropMinutes = Store.int("dropMinutes", 0) { didSet { Store.set(dropMinutes, "dropMinutes") } }
+    /// Pulls when this run started (the pull counter covers the whole session), and whether the cooldown just ended.
+    var dropsAtStart = 0
+    var cooldownEndedThisRun = false
+    var cooldownZeroSince: Date?
+    var cooldownZeroReads = 0
+    var cooldownSeenThisRun = false
+    var dropsThisRun: Int { max(0, drops - dropsAtStart) }
     @Published var interval = Store.dbl("interval", 0.3) { didSet { Store.set(interval, "interval") } }
     @Published var autoSell = Store.bool("autoSell", false) { didSet { Store.set(autoSell, "autoSell") } }
     @Published var sellAt = Store.int("sellAt", 50) { didSet { Store.set(sellAt, "sellAt") } }
@@ -1428,6 +3200,13 @@ final class Engine: ObservableObject {
     @Published var lossLimitOn = Store.bool("lossLimitOn", false) { didSet { Store.set(lossLimitOn, "lossLimitOn") } }
     @Published var maxLoss = Store.int("maxLoss", 60) { didSet { Store.set(maxLoss, "maxLoss") } }
     @Published var liveFeed = Store.bool("liveFeed", true) { didSet { Store.set(liveFeed, "liveFeed") } }
+    /// Normal clicks wait for a pause in your own mouse/keyboard use, then put your pointer back and return you to
+    /// the app you were in — so you can keep using the Mac while the bot runs.
+    @Published var shareMouse = Store.bool("shareMouse", true) { didSet { Store.set(shareMouse, "shareMouse") } }
+    private var borrowed: (point: CGPoint, app: NSRunningApplication?)?
+    private var giveBackTask: Task<Void, Never>?
+    private var waitingForYouSince: Date?
+    @Published var waitingForYou = false
     @Published var backgroundClicks = Store.bool("backgroundClicks", false) { didSet { Store.set(backgroundClicks, "backgroundClicks"); bgFailed = false } }
     @Published var cooldownSource = CooldownSource(rawValue: Store.str("cooldownSource", CooldownSource.game.rawValue)) ?? .game {
         didSet { Store.set(cooldownSource.rawValue, "cooldownSource") }
@@ -1475,6 +3254,9 @@ final class Engine: ObservableObject {
 
     private var task: Task<Void, Never>?
     @Published var paused = false
+    @Published var clickSpeed = ClickSpeed(rawValue: Store.str("clickSpeed", ClickSpeed.quick.rawValue)) ?? .quick { didSet { Store.set(clickSpeed.rawValue, "clickSpeed") } }
+    /// Adds several checked songs to a quest in one quick burst instead of one tap per screen read.
+    @Published var autoAddSongs = Store.bool("autoAddSongs", true) { didSet { Store.set(autoAddSongs, "autoAddSongs") } }
     @Published var speed = Speed(rawValue: Store.str("speed", Speed.balanced.rawValue)) ?? .balanced { didSet { Store.set(speed.rawValue, "speed") } }
     private var pausedAt: Date?
     private var forceInbox = false, forceMarket = false
@@ -1524,6 +3306,9 @@ final class Engine: ObservableObject {
     var questAdded = 0 { willSet { if newValue != questAdded { objectWillChange.send() } } }
     var questNeeded = 0 { willSet { if newValue != questNeeded { objectWillChange.send() } } }
     @Published var traderPlus = Store.bool("traderPlus", false) { didSet { Store.set(traderPlus, "traderPlus") } }
+    /// Trader+: finish merge quests you already have the songs for before re-rolling, so each artist moves on to
+    /// its next quest (and soon reaches a "Trade with" quest) instead of re-rolling away work you could finish.
+    @Published var traderFinishFirst = Store.bool("traderFinishFirst", true) { didSet { Store.set(traderFinishFirst, "traderFinishFirst") } }
     @Published var tradeMaxPeople = Store.int("tradeMaxPeople", 10) { didSet { Store.set(tradeMaxPeople, "tradeMaxPeople") } }
     @Published var maxRerolls = Store.int("maxRerolls", 100) { didSet { Store.set(maxRerolls, "maxRerolls") } }
     /// Trader+: also re-roll "Trade with N people whose username starts with …" (only open-to-anyone trades are kept).
@@ -1546,6 +3331,9 @@ final class Engine: ObservableObject {
     @Published var lifeOffers = Store.int("lifeOffers", 0) { didSet { Store.set(lifeOffers, "lifeOffers") } }
     @Published var lifeRerolls = Store.int("lifeRerolls", 0) { didSet { Store.set(lifeRerolls, "lifeRerolls") } }
     @Published var luckyGems = Store.int("luckyGems", 0) { didSet { Store.set(luckyGems, "luckyGems") } }
+    /// Also send alerts to your phone through ntfy (off until you switch it on and pick a topic).
+    @Published var phoneOn = Store.bool("phoneOn", false) { didSet { Store.set(phoneOn, "phoneOn") } }
+    @Published var phoneTopic = Store.str("phoneTopic", "") { didSet { Store.set(phoneTopic, "phoneTopic") } }
     @Published var notifyOn = Store.bool("notifyOn", true) { didSet { Store.set(notifyOn, "notifyOn"); if notifyOn { Notify.requestPermission { self.notifyAllowed = $0 } } } }
     @Published var notifyKinds = Set(Store.d.stringArray(forKey: "notifyKinds") ?? NotifyKind.allCases.filter(\.defaultOn).map(\.rawValue)) {
         didSet { Store.set(Array(notifyKinds), "notifyKinds") }
@@ -1554,6 +3342,20 @@ final class Engine: ObservableObject {
     @Published var notifyAllowed = true
     /// Sell a quest's reward song when that artist is 1–2 songs from their next tier.
     @Published var sellFromCollection = Store.bool("sellFromCollection", false) { didSet { Store.set(sellFromCollection, "sellFromCollection") } }
+    /// Full-catalog artists: sell their quest rewards with "Sell for" on the reward card (Common, Uncommon and Rare
+    /// only, never a shiny or a kept rarity), so their catalog never fills up again and no trip to the artist page is needed.
+    @Published var sellFullCatalogRewards = Store.bool("sellFullCatalogRewards", Store.bool("sellFromCollection", false)) {
+        didSet { Store.set(sellFullCatalogRewards, "sellFullCatalogRewards") }
+    }
+    /// Artists that showed "No track found" (every song collected).
+    @Published var fullCatalog = Set(Store.d.stringArray(forKey: "fullCatalogArtists") ?? []) {
+        didSet { Store.set(Array(fullCatalog).sorted(), "fullCatalogArtists") }
+    }
+    var rewardSellAt = Date.distantPast
+    /// The reward card the bot pressed "Sell for" on, waiting for the game's "Are you sure to quicksell…?" — counted once confirmed.
+    var pendingRewardSale: (title: String?, artist: String?, rarity: String?, coins: Int)?
+    /// Selling is final, so a reward card's chip is checked on several frames first (the shiny glow pulses).
+    var sellLooks: (key: String, count: Int, at: Date) = ("", 0, .distantPast)
     /// Artists whose whole catalog is collected (game says "No track found") — their quests are skipped.
     @Published var completeArtists = Set(Store.d.stringArray(forKey: "completeArtists") ?? []) { didSet { Store.set(Array(completeArtists), "completeArtists") } }
     @Published var traders = Set(Store.d.stringArray(forKey: "traders") ?? []) { didSet { Store.set(Array(traders), "traders") } }
@@ -1567,12 +3369,15 @@ final class Engine: ObservableObject {
     var tradeDone = Set<String>()
     var tradeRecorded = Set<String>()
     var rerolls = 0
+    /// When the open quest first showed "no songs to merge" (Trader+ waits a moment for the Re-roll button before leaving).
+    var noSongsSeenAt: Date?
     var offerStage = 0          // 0 none, 1 adding a song, 2 submitted
     var offerTaps = 0
     var offerScrolls = 0
     var offerSubmittedAt: Date?
     var offerSongName = ""
     var offerOpenedAt = Date.distantPast
+    var lastFinishFirstNote = ""
     var offerTapAt = Date.distantPast
     var offerFixes = 0
     var listLeaving = 0
@@ -1595,11 +3400,33 @@ final class Engine: ObservableObject {
     var lastRerollTitle = ""
     var rerollsStreak = 0
     var letsGoTaps = 0
-    @Published var shinySongs: Set<String> = []
+    /// Shinies seen (by song title), kept between runs so a shiny is protected even where its glow can't be read.
+    @Published var shinySongs: Set<String> = Set(Store.d.stringArray(forKey: "shinySongs") ?? []) {
+        didSet { if shinySongs != oldValue { Store.set(Array(shinySongs).sorted(), "shinySongs") } }
+    }
+    /// How each remembered shiny looked when it was spotted ("Nightcore 2 — Ken Carson"), for showing in lists.
+    var shinyNames: [String: String] = (Store.d.dictionary(forKey: "shinyNames") as? [String: String]) ?? [:] {
+        didSet { Store.set(shinyNames, "shinyNames") }
+    }
+    /// A remembered shiny for display: its spotted name, or its key tidied up ("nightcore2|kencarson" → "Nightcore2 — Kencarson").
+    func shinyDisplayName(_ key: String) -> String {
+        if let n = shinyNames[key] { return n }
+        return key.split(separator: "|").map { $0.prefix(1).uppercased() + $0.dropFirst() }.joined(separator: " — ")
+    }
     @Published var shiniesProtected = 0
     var protectedOffers = Set<String>()
     var lastQuickKey = ""
     var keyChangedAt = Date.distantPast
+    // Learning from taps that do nothing (see press / reviewLastPress).
+    var pendingPress: (label: String, key: String, at: Date, nudge: Int)?
+    var pressMisses: [String: (count: Int, at: Date)] = [:]
+    @Published var tapFixes: [String: Int] = (Store.d.dictionary(forKey: "tapFixes") as? [String: Int]) ?? [:] {
+        didSet { Store.set(tapFixes, "tapFixes") }
+    }
+    @Published var tapsLearnedThisRun = 0
+    var shiniesThisRun = 0
+    /// Small vertical nudges (share of the window height) tried when a button doesn't respond. Negative = lower.
+    static let tapNudges: [CGFloat] = [0, -0.008, 0.008, -0.015, 0.015]
     var lastTapAt = Date.distantPast
     var tapKey = ""
     var lastNoTrackAt = Date.distantPast
@@ -1653,6 +3480,8 @@ final class Engine: ObservableObject {
     var acquireNoOpen = 0
     var rowTapRetries = 0
     var claimWaitStart: Date?
+    var claimScrolled = false
+    var falseReady: [String: Date] = [:]     // quests whose ✓ turned out to be a misread (ignored for 30 min)
     var inboxRefreshAt = Date.distantPast
     var claimingTrade = false
     let scrollSign = -1          // fixed: negative wheel = reveal content further down
@@ -1679,6 +3508,9 @@ final class Engine: ObservableObject {
     var pickupSince = Date.distantPast
     var listStale = 0
     var lastListSignature = ""
+    var listWaitUntil = Date.distantPast
+    var passSeen = Set<String>()          // quests seen on the list in this pass
+    var passStartedAt = Date()            // with "Constant" re-checks, a quest is tried once per pass
     var unknownSince: Date?
     var scrollCheck: (hits: [TextHit], down: Bool)?
 
@@ -1689,7 +3521,7 @@ final class Engine: ObservableObject {
             if interval >= 1.5 { interval = 0.3 }
             Store.set(true, "migratedV4")
         }
-        knownSongs = Set(history.compactMap { songKey($0.title, $0.artist) })
+        knownSongs = Set(history.compactMap { songKey($0.title, $0.artist) }); knownArtists = nil
     }
 
     func color(rarity r: String) -> Color { Color(hex: cats.rarities.first { $0.name == r }?.color) }
@@ -1731,6 +3563,22 @@ final class Engine: ObservableObject {
     }
 
     var avgCycle: Double? { cycleTimes.isEmpty ? nil : cycleTimes.reduce(0, +) / Double(cycleTimes.count) }
+
+    /// Why a Drops run should end now (checked only between drops, never with a card on its way).
+    func dropStopReason(_ now: Date) -> String? {
+        switch dropStop {
+        case .never: break
+        case .pulls:
+            if maxDrops > 0, dropsThisRun >= maxDrops { return "Done: pulled \(dropsThisRun) drops." }
+        case .cooldown:
+            if cooldownEndedThisRun { return "The cooldown ended: pulled \(dropsThisRun) drops." }
+            if maxDrops > 0, cooldownSeenThisRun, dropsThisRun >= maxDrops { return "Pulled \(dropsThisRun) drops, the cooldown's count." }
+        }
+        if dropMinutes > 0, let st = runStartedAt, now.timeIntervalSince(st) >= Double(dropMinutes) * 60 {
+            return "Time limit reached (\(dropMinutes) min): pulled \(dropsThisRun) drops."
+        }
+        return nil
+    }
 
     /// True while a pull cooldown is running.
     var onCooldown: Bool {
@@ -1779,6 +3627,7 @@ final class Engine: ObservableObject {
     var phaseText: String {
         guard running else { return "Stopped" }
         if paused { return "Paused\(shortcuts[.pause].map { " — \($0.label) to resume" } ?? "")" }
+        if waitingForYou { return "Waiting for you to pause the mouse…" }
         if mode == .quests { return questStatus }
         switch phase {
         case .searching: return sellDuringCooldown && onCooldown ? "Looking for a drop · cooldown: selling all" : "Looking for a drop…"
@@ -1796,14 +3645,17 @@ final class Engine: ObservableObject {
         if log.count > 300 { log.removeLast() }
         let d = DateFormatter(); d.dateFormat = "yyyy-MM-dd HH:mm:ss"
         Debug.log("\(d.string(from: Date()))  [\(mode.rawValue)] \(s)")
+        if running && s.hasPrefix("Recovering") { healthRecovered += 1 }
     }
 
     /// Send a Mac notification if that kind is switched on (at most once every 2 min per kind, except rare pulls).
     func notify(_ kind: NotifyKind, _ title: String, _ body: String) {
-        guard notifyOn, notifyKinds.contains(kind.rawValue) else { return }
+        let phone = phoneOn && !phoneTopic.isEmpty
+        guard notifyOn || phone, notifyKinds.contains(kind.rawValue) else { return }
         if kind != .rare && kind != .milestone, let t = lastNotified[kind.rawValue], Date().timeIntervalSince(t) < 120 { return }
         lastNotified[kind.rawValue] = Date()
-        Notify.send(title, body)
+        if notifyOn { Notify.send(title, body) }
+        if phone { PhoneAlert.send(phoneTopic, title, body) }
     }
 
     func checkNotifyPermission() {
@@ -1831,20 +3683,50 @@ final class Engine: ObservableObject {
 
     /// Remembers a song as shiny so it's never traded, merged, posted or sold — even when the glow
     /// can't be seen later (e.g. on a screen without the halo).
-    func rememberShiny(_ title: String?, where place: String) {
+    /// Remembered as "title|artist" whenever the artist is known: songs called "Outro" or "Amazing" by other
+    /// artists are not shinies. (Older entries are title-only; those only count where no artist can be read.)
+    func rememberShiny(_ title: String?, artist: String? = nil, where place: String) {
         guard let t = title, squash(t).count >= 2, t != "?" else { return }
-        let k = squash(t)
-        if shinySongs.insert(k).inserted { note("✨ Shiny spotted: \(t) (\(place)) — it will never be traded, merged, posted or sold") }
+        let a = artist.map(squash) ?? ""
+        let k = a.count >= 2 && artist != "?" ? squash(t) + "|" + a : squash(t)
+        if shinySongs.insert(k).inserted {
+            shinyNames[k] = a.count >= 2 && artist != "?" ? "\(t) — \(artist!)" : t
+            shiniesThisRun += 1
+            note("✨ Shiny spotted: \(t)\(a.count >= 2 ? " — \(artist!)" : "") (\(place)) — it will never be traded, merged, posted or sold")
+            snapshot("shiny-spotted")
+        }
     }
-    func isShinyKnown(_ title: String?) -> Bool { title.map { shinySongs.contains(squash($0)) } ?? false }
+    /// Songs whose chip looked "maybe shiny" on some frame this run: never sold this run, even if a later frame looks plain
+    /// (the shiny glow pulses, so one frame can catch it dim).
+    var maybeShiny = Set<String>()
+    func noteMaybeShiny(_ title: String?, artist: String?) {
+        guard let t = title, squash(t).count >= 2 else { return }
+        maybeShiny.insert(squash(t) + "|" + squash(artist ?? ""))
+    }
+    func isMaybeShiny(_ title: String?, artist: String?) -> Bool {
+        guard let t = title else { return false }
+        return maybeShiny.contains(squash(t) + "|" + squash(artist ?? ""))
+    }
+    func isShinyKnown(_ title: String?, artist: String? = nil) -> Bool {
+        guard let t = title else { return false }
+        if isMaybeShiny(t, artist: artist) { return true }
+        let tk = squash(t)
+        if let artist, artist != "?", squash(artist).count >= 2 {
+            // Older title-only entries still count for distinctive titles ("margiela", "nightcore2"); short common
+            // titles ("outro", "amazing") only count with the artist, so other artists' songs aren't blocked.
+            return shinySongs.contains(tk + "|" + squash(artist)) || (tk.count >= 8 && shinySongs.contains(tk))
+        }
+        return shinySongs.contains(tk) || shinySongs.contains { $0.hasPrefix(tk + "|") }
+    }
 
     /// A row in the collection's sell mode that may be sold: Common/Uncommon, not never-sell, clearly not shiny.
-    func sellable(_ chip: TextHit, _ rarity: String, hits: [TextHit], img: CGImage, order: [String]) -> Bool {
+    func sellable(_ chip: TextHit, _ rarity: String, hits: [TextHit], img: CGImage, order: [String], artist: String? = nil) -> Bool {
         guard order.contains(rarity), !isKept(rarity) else { return false }
         let title = hits.first { t in t.box.maxX < chip.box.minX && abs(t.box.midY - chip.box.midY) < 0.03 && t.box.minX > 0.15 }?.text
         let sc = shinyCheck(chip, in: img)
-        if sc == .shiny { rememberShiny(title, where: "your collection") }
-        return sc == .normal && !isShinyKnown(title)
+        if sc == .shiny { rememberShiny(title, artist: artist, where: "your collection") }
+        if sc == .unsure { noteMaybeShiny(title, artist: artist) }
+        return sc == .normal && !isShinyKnown(title, artist: artist)
     }
 
     /// A song row the bot may use (merge, offer, sell): readable rarity, not never-sell, clearly not shiny.
@@ -1862,10 +3744,35 @@ final class Engine: ObservableObject {
             // Never tapped while it glows; remembered for the whole run once a second frame agrees.
             let k = squash(r.title)
             shinyVotes[k, default: 0] += 1
-            if shinyVotes[k]! >= 2 { rememberShiny(r.title, where: "song list") }
+            if shinyVotes[k]! >= 2 { rememberShiny(r.title, artist: r.artist, where: "song list") }
         }
-        if r.shiny != .normal || isShinyKnown(r.title) { return false }
+        if r.shiny != .normal || isShinyKnown(r.title, artist: r.artist) { return false }
         return !isKept(r.rarity)
+    }
+
+    /// Saves a kept card (Epic, Lyrics, anything on the keep list, or a confirmed shiny) to the Stats showcase.
+    func addToShowcase(_ img: CGImage, _ s: Screen, source: String) {
+        let r = s.rarity ?? "Unknown"
+        let shiny = s.title.map { isShinyKnown($0, artist: s.artist) && !isMaybeShiny($0, artist: s.artist) } ?? false
+        guard isKept(r) || shiny else { return }
+        let title = s.title ?? "Unknown song", artist = s.artist ?? ""
+        if let last = showcase.first(where: { squash($0.title) == squash(title) && squash($0.artist) == squash(artist) }),
+           Date().timeIntervalSince(last.date) < 120 { return }            // the same card seen twice
+        let tall = ShowcaseItem.isTallRarity(r)
+        guard let pic = Showcase.savePicture(img, tall: tall) else { return }
+        showcase.insert(ShowcaseItem(id: pic.art, file: pic.art, title: title, artist: artist, rarity: r, genre: s.genre ?? "",
+                                     date: Date(), source: source, shiny: shiny, tint: pic.tint, cardFile: pic.card, tall: tall), at: 0)
+        if showcase.count > 400 {
+            for old in showcase.suffix(from: 400) { try? FileManager.default.removeItem(at: old.url); try? FileManager.default.removeItem(at: old.cardURL) }
+            showcase = Array(showcase.prefix(400))
+        }
+        Showcase.write(showcase)
+    }
+    func removeFromShowcase(_ item: ShowcaseItem) {
+        try? FileManager.default.removeItem(at: item.url)
+        if item.cardURL != item.url { try? FileManager.default.removeItem(at: item.cardURL) }
+        showcase.removeAll { $0.id == item.id }
+        Showcase.write(showcase)
     }
 
     /// Keep a temporary picture of each quest reward (cleared when the app starts).
@@ -1881,6 +3788,7 @@ final class Engine: ObservableObject {
         }
         rewardShots.insert(RewardShot(url: url, title: s.title ?? "Unknown song", artist: s.artist ?? quest ?? "",
                                       rarity: s.rarity ?? "Unknown", date: Date(), sold: sold), at: 0)
+        if !sold { addToShowcase(img, s, source: quest != nil ? "Quest reward" : "Received") }
         if rewardShots.count > 60 {
             for old in rewardShots.suffix(from: 60) { try? FileManager.default.removeItem(at: old.url) }
             rewardShots = Array(rewardShots.prefix(60))
@@ -1889,6 +3797,7 @@ final class Engine: ObservableObject {
 
     /// Write stats for the desktop widget and ask it to refresh.
     func publishWidget(force: Bool = false) {
+        if force { recordDay() }
         if !force, Date().timeIntervalSince(lastWidgetPush) < 5 { return }
         lastWidgetPush = Date()
         struct WidgetStats: Codable {
@@ -1910,6 +3819,10 @@ final class Engine: ObservableObject {
         guard let (img, hits) = lastFrame else { return }
         if let t = lastSnapshot[label], Date().timeIntervalSince(t) < 60 { return }
         lastSnapshot[label] = Date()
+        if running {
+            if ["card-unreadable", "reroll-not-found", "quest-not-unlocking", "card-slow"].contains(label) { healthMisreads += 1 }
+            if label.contains("unknown") || label == "event-screen" { healthUnknown += 1 }
+        }
         Debug.snapshot(img, hits: hits, label: label)
     }
 
@@ -1985,7 +3898,7 @@ final class Engine: ObservableObject {
     }
 
     func clearHistory() {
-        History.clear(); history = []; knownSongs = []
+        History.clear(); history = []; knownSongs = []; knownArtists = nil
         note("Pull history cleared (duplicate detection and coin economics start fresh).")
     }
 
@@ -2003,6 +3916,7 @@ final class Engine: ObservableObject {
         phase = .searching
         bgFailed = false
         qphase = .navigate; currentQuest = nil; triedAt = [:]; listStale = 0; unknownSince = nil
+        passSeen = []; passStartedAt = Date(); lastListSignature = ""
         goal = .quests; offerStage = 0; listLeaving = 0; cardWaitUntil = nil; recoverStep = 0
         // Keep the schedule across restarts; anything overdue runs shortly after Start.
         let lastInbox = Date(timeIntervalSince1970: Store.dbl("lastInboxAt", 0))
@@ -2015,15 +3929,22 @@ final class Engine: ObservableObject {
         sellJob = nil; pickedRows = []
         questStatus = "Starting…"
         runStartedAt = Date()
+        // "This run" numbers start from zero each Start (quests per hour used to divide the whole app session's
+        // quests by just this run's time, giving numbers like 1,600 an hour).
+        questsDone = 0; songsMerged = 0; questsSkipped = 0; tradesDone = 0; offersPosted = 0; rerollsDone = 0
+        dropsAtStart = drops; cooldownEndedThisRun = false; cooldownSeenThisRun = false; cooldownZeroSince = nil; cooldownZeroReads = 0
+        soldCount = 0; soldCoins = 0; spent = 0; maybeShiny = []; pendingRewardSale = nil; sellLooks = ("", 0, .distantPast)
         paused = false; pausedAt = nil; forceInbox = false; forceMarket = false
         waitUntil = nil; waitReason = ""; networkErrors = []; popupsHandled = 0; offersThisVisit = 0
+        pendingPress = nil; pressMisses = [:]; tapsLearnedThisRun = 0; shiniesThisRun = 0
+        healthMisreads = 0; healthUnknown = 0; healthRefused = 0; healthRecovered = 0; autoRecoverAt = nil
         let keys = [shortcuts[.stop].map { "\($0.label) to stop" }, shortcuts[.pause].map { "\($0.label) to pause" }].compactMap { $0 }
         note("Started \(mode == .quests ? "quests" : "drops").\(keys.isEmpty ? "" : " Press " + keys.joined(separator: ", ") + " from any app.")")
         publishWidget(force: true)
         refreshHotkeys()
         task = Task { [weak self] in
             while let self, !Task.isCancelled, self.running {
-                if self.paused { try? await Task.sleep(for: .milliseconds(200)); continue }
+                if self.paused { await self.pausedTick(); try? await Task.sleep(for: .milliseconds(200)); continue }
                 if self.mode == .quests { await self.questTick() } else { await self.tick() }
                 await self.promoTick()
                 // Mid-sequence: poll quickly. Waiting for drops: use the user's interval.
@@ -2035,6 +3956,7 @@ final class Engine: ObservableObject {
 
     func stop(_ why: String) {
         guard running else { return }
+        DispatchQueue.global(qos: .utility).async { ShinyRefs.save() }
         running = false
         phase = .searching
         task?.cancel(); task = nil
@@ -2042,6 +3964,7 @@ final class Engine: ObservableObject {
         refreshHotkeys()
         Task { await feed.stop() }
         note(why)
+        summarizeRun(why)
         publishWidget(force: true)
         if why != "Stopped." && !why.hasPrefix("Stopped (") { notify(.stopped, "Soundmap Stat Tools stopped", why) }
     }
@@ -2049,6 +3972,56 @@ final class Engine: ObservableObject {
     // MARK: Pause and shortcuts
 
     /// Pausing holds the run where it is: nothing is reset and it carries on from the same step.
+    private var spendBlocks: [Date] = []
+    /// A tap was refused because it could spend something. Logged with a screenshot; the bot pauses so you can
+    /// close the screen yourself (on a shop or payment screen straight away, otherwise after 2 refusals in a minute).
+    func spendBlocked(_ why: String, hit: TextHit) {
+        let now = Date()
+        spendBlocks = spendBlocks.filter { now.timeIntervalSince($0) < 60 } + [now]
+        if running { healthRefused += 1 }
+        note("🛑 Didn't tap \(hit.text.isEmpty ? "there" : "“\(hit.text)”") — \(why). The bot never spends gems, diamonds or money.")
+        snapshot("spend-blocked")
+        Blackbox.save(label: "spend-blocked")
+        if why.hasPrefix("shop") || spendBlocks.count >= 2, running, !paused {
+            paused = true; pausedAt = now
+            recoveries = recoveries.filter { now.timeIntervalSince($0) < 600 }
+            // Not a shop/payment screen, and it hasn't had to do this 3 times in 10 minutes: it closes it itself shortly.
+            if autoRecover && !why.hasPrefix("shop") && recoveries.count < 3 {
+                autoRecoverAt = now.addingTimeInterval(12)
+                note("⏸ Paused: a screen that can spend gems or money is open. The bot will close it and carry on in 12 s (or close it yourself and press Resume).")
+            } else {
+                note("⏸ Paused: a screen that can spend gems or money is open. Close it in the game, then press Resume.")
+            }
+            notify(.stuck, "Paused: purchase screen", "Soundmap is showing something that costs gems or money. Close it, then resume the bot.")
+            publishWidget(force: true)
+        }
+    }
+
+    /// While paused after a refused tap: once its time comes, close the screen (a cancel-type button, else the back
+    /// arrow) and resume. Shop and payment screens are always left to you.
+    func pausedTick() async {
+        guard paused, let at = autoRecoverAt, Date() >= at else { return }
+        autoRecoverAt = nil
+        guard let pair = try? await grab() else { return }
+        let (win, img) = pair
+        let hits = await Task.detached(priority: .userInitiated) { (try? recognizeText(in: img)) ?? [] }.value
+        lastFrame = (img, hits)
+        if hits.contains(where: { h in SpendGuard.shopScreen.contains { h.low.contains($0) } || SpendGuard.price(h.text) }) {
+            note("⏸ Still paused: that's a shop or payment screen, which is always left to you. Close it, then press Resume.")
+            notify(.stuck, "Paused: purchase screen", "Close it in Soundmap, then resume the bot.")
+            return
+        }
+        recoveries.append(Date()); healthRecovered += 1
+        let closers = ["x", "close", "cancel", "not now", "no thanks", "maybe later", "no", "back"]
+        var done = false
+        if let c = hits.first(where: { closers.contains($0.low) && $0.box.midY > 0.065 && $0.box.midY < 0.9 }) { done = await press(c, in: win) }
+        if !done { let p = backArrowPoint(hits); await tapAt(p.x, p.y, in: win) }
+        try? await Task.sleep(for: .milliseconds(600))
+        spendBlocks = []
+        note("🔁 Recovered by itself: closed the screen and carried on (\(recoveries.count) of 3 allowed in 10 min)")
+        resume()
+    }
+
     func togglePause() {
         guard running else { return }
         if paused { resume(); return }
@@ -2060,7 +4033,7 @@ final class Engine: ObservableObject {
     func resume() {
         guard paused else { return }
         let away = Int(Date().timeIntervalSince(pausedAt ?? Date()))
-        paused = false; pausedAt = nil
+        paused = false; pausedAt = nil; autoRecoverAt = nil
         // These timers measure how long a screen has been up: don't let the pause look like the game being stuck.
         unknownSince = nil; unstableSince = nil; lastQuickKey = ""; waitUntil = nil; waitReason = ""
         note("▶︎ Resumed after \(away >= 60 ? "\(away / 60) min \(away % 60) s" : "\(away) s")")
@@ -2141,7 +4114,11 @@ final class Engine: ObservableObject {
         if liveFeed {
             do {
                 try await feed.ensure(for: win)
-                if let img = feed.latest { return (win, img) }
+                // A feed that has gone quiet for a few seconds may be stuck (it once showed the same screen for
+                // minutes): take a fresh screenshot instead so the bot never acts on an old picture.
+                if let img = feed.latest, feed.age < 3 { return (win, img) }
+                // Quiet feed (a still screen sends no frames): one fresh screenshot a second is plenty.
+                if let shot = quietShot, Date().timeIntervalSince(shot.at) < 1 { return (win, shot.img) }
             } catch {
                 liveFeed = false
                 note("Live feed unavailable (\(error.localizedDescription)) — using screenshots.")
@@ -2153,8 +4130,11 @@ final class Engine: ObservableObject {
         cfg.width = Int(win.frame.width * scale)
         cfg.height = Int(win.frame.height * scale)
         cfg.showsCursor = false
-        return (win, try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg))
+        let img = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+        if liveFeed { quietShot = (img, Date()) }
+        return (win, img)
     }
+    private var quietShot: (img: CGImage, at: Date)?
 
     /// OCR off the main thread. Fast mode (~7 ms) for polling, accurate (~100+ ms) for decisions.
     private func read(_ img: CGImage, accurate: Bool) async -> Screen {
@@ -2170,13 +4150,40 @@ final class Engine: ObservableObject {
         // The full map top bar (with diamonds) is where the hourglass lives: no hourglass there = no cooldown.
         if s.diamonds != nil {
             let new = s.cooldown ?? 0
+            let now = Date()
+            if new == 0 {
+                // The hourglass hides for a moment while a card animates in or out, which used to read as
+                // "cooldown finished" with hundreds of pulls left. Only believe 0 with no card on screen, read
+                // 3 times over 4 s — and, if the last count was well above 0 (it counts down one per pull),
+                // only after 20 s of 0.
+                if s.collectButton != nil || s.openButton == nil && (gameCooldown ?? 0) > 0 { return }
+                if cooldownZeroSince == nil { cooldownZeroSince = now; cooldownZeroReads = 0 }
+                cooldownZeroReads += 1
+                let waited = now.timeIntervalSince(cooldownZeroSince!)
+                let last = gameCooldown ?? 0
+                if cooldownZeroReads < 3 || waited < 4 || (last > 3 && waited < 20) { return }
+            } else {
+                cooldownZeroSince = nil; cooldownZeroReads = 0
+            }
             if new > 0 && (gameCooldown ?? 0) == 0 { note("⌛ Game cooldown started: \(new)") }
-            if new == 0 && (gameCooldown ?? 0) > 0 { note("⌛ Game cooldown finished") }
+            if new == 0 && (gameCooldown ?? 0) > 0 {
+                note("⌛ Game cooldown finished")
+                if running && mode == .drops && dropStop == .cooldown { cooldownEndedThisRun = true }
+            }
             gameCooldown = new
+            if running && mode == .drops && dropStop == .cooldown {
+                // Fill X in from the hourglass: the pulls left in the cooldown, counted from this run's pulls so far.
+                if new > 0 { maxDrops = dropsThisRun + new; cooldownSeenThisRun = true }
+                else if !cooldownSeenThisRun && !cooldownEndedThisRun {
+                    stop("No cooldown is running, so there's nothing to wait for. Choose “After X pulls” to set a number instead.")
+                }
+            }
         }
     }
 
-    func press(_ hit: TextHit, in win: SCWindow) async {
+    /// False when the tap was refused (spend guard, Re-Roll without Trader+) or couldn't be sent.
+    @discardableResult
+    func press(_ hit: TextHit, in win: SCWindow) async -> Bool {
         // Re-roll only works with Trader+; without it the button just opens a popup — never tap it then.
         if !traderPlus || rerollBlocked, let hits = lastFrame?.1,
            hits.contains(where: { r in
@@ -2185,23 +4192,46 @@ final class Engine: ObservableObject {
                    && hit.box.midX > r.box.minX - 0.12 && hit.box.midX < r.box.maxX + 0.12
            }) {
             Debug.log("blocked a tap on Re-Roll (Trader+ is off)")
-            return
+            return false
+        }
+        // Spend guard: never tap anything that buys, costs gems/diamonds or real money (or coins outside Drops).
+        guard let (img, hits) = lastFrame else { Debug.log("no screen read yet — tap skipped"); return false }
+        if let why = SpendGuard.blockReason(tap: hit, hits: hits, image: img, allowCoins: mode == .drops) {
+            spendBlocked(why, hit: hit)
+            return false
         }
         lastTapAt = Date(); tapKey = lastQuickKey
+        // Learning: a button that didn't respond a moment ago is tapped a little higher or lower this time,
+        // and a position that worked before is remembered (Settings → Advanced can forget them).
+        let label = squash(hit.text)
+        var nudge = 0
+        if (2...24).contains(label.count) {
+            nudge = tapFixes[label] ?? 0
+            if let m = pressMisses[label], Date().timeIntervalSince(m.at) < 20 {
+                nudge = (nudge + m.count) % Engine.tapNudges.count
+            }
+            pendingPress = (label, lastQuickKey, Date(), nudge)
+        }
         let f = win.frame  // global points, top-left origin (same space as CGEvent)
         // Safe zone: anything in the bottom ~6% can hit the home bar and close Soundmap.
-        let y = min(max(hit.box.midY, 0.065), 0.92)
+        let y = min(max(hit.box.midY + Engine.tapNudges[nudge] * (hit.box.midY > 0.1 ? 1 : 0), 0.065), 0.92)
         if y != hit.box.midY && hit.box.midY < 0.065 { Debug.log("tap raised from y=\(String(format: "%.3f", hit.box.midY)) to the safe zone") }
         let p = CGPoint(x: f.minX + min(max(hit.box.midX, 0.04), 0.96) * f.width, y: f.minY + (1 - y) * f.height)
-        guard let pid = win.owningApplication?.processID else { return }
-        if backgroundClicks && !bgFailed {
-            clickInBackground(at: p, pid: pid); return
+        guard let pid = win.owningApplication?.processID else { return false }
+        if let t = bgTarget(win) {
+            await waitForTypingPause()
+            await BackgroundInput.click(t, at: p, hold: clickSpeed.hold); return true
         }
+        _ = pid
+        await borrowInput(win)
+        guard running || !shareMouse else { return false }
         if let app = NSRunningApplication(processIdentifier: pid), !app.isActive {
             app.activate()
             try? await Task.sleep(for: .milliseconds(150))
         }
-        click(at: p)
+        await quickClick(at: p, clickSpeed)
+        giveBack()
+        return true
     }
 
     private var lastPopupAt = Date.distantPast
@@ -2220,7 +4250,7 @@ final class Engine: ObservableObject {
         unknownSince = nil
         guard let b = d.button else {
             switch d.kind {
-            case .update, .signIn, .maintenance where d.hasButtons:
+            case .update where d.hasButtons, .signIn where d.hasButtons, .maintenance where d.hasButtons:
                 // Only the user can deal with these: hold the run instead of guessing.
                 if !paused {
                     note("⚠︎ Soundmap is showing a \(d.kind.rawValue): “\(d.message)” — pausing until you deal with it")
@@ -2255,6 +4285,145 @@ final class Engine: ObservableObject {
         default: break
         }
         return true
+    }
+
+    /// Did the last button press do anything? Once the game has had time to react: if the screen changed, the
+    /// position worked (remember it if it took a nudge); if not, count a miss so the next press is nudged.
+    func reviewLastPress(_ key: String, _ now: Date) {
+        guard let p = pendingPress, now.timeIntervalSince(p.at) >= speed.reactWait + 0.5 else { return }
+        pendingPress = nil
+        if key != p.key {
+            let hadMisses = pressMisses[p.label] != nil
+            pressMisses[p.label] = nil
+            if hadMisses && p.nudge != (tapFixes[p.label] ?? 0) {
+                tapFixes[p.label] = p.nudge == 0 ? nil : p.nudge
+                tapsLearnedThisRun += 1
+                let d = Engine.tapNudges[p.nudge]
+                note("🧠 Learned: “\(p.label)” responds when tapped \(d == 0 ? "in the middle" : d < 0 ? "a little lower" : "a little higher") — remembered for next time")
+            }
+        } else {
+            let m = pressMisses[p.label]
+            let count = (m.map { now.timeIntervalSince($0.at) < 20 ? $0.count : 0 } ?? 0) + 1
+            pressMisses[p.label] = (count, now)
+            // A remembered position that keeps missing is forgotten.
+            if count >= 3, tapFixes[p.label] != nil { tapFixes[p.label] = nil; Debug.log("forgot the learned position for \(p.label)") }
+        }
+    }
+
+    // MARK: Update check
+
+    static let releasesAPI = URL(string: "https://api.github.com/repos/ZephyrPotts/soundmap-stat-tools/releases/latest")!
+    static let releasesPage = URL(string: "https://github.com/ZephyrPotts/soundmap-stat-tools/releases/latest")!
+
+    /// Asks GitHub for the latest release (no personal information is sent). Automatic checks run at most every 6 hours.
+    func checkForUpdate(manual: Bool = false) async {
+        guard manual || checkUpdates else { return }
+        let last = Store.dbl("lastUpdateCheck", 0)
+        if !manual && Date().timeIntervalSince1970 - last < 6 * 3600 {
+            if let v = Store.d.string(forKey: "latestVersion"), Engine.isNewer(v, than: Engine.appVersion) {
+                updateAvailable = UpdateInfo(version: v, url: URL(string: Store.str("latestURL", "")) ?? Engine.releasesPage)
+            }
+            return
+        }
+        if manual { updateStatus = "Checking…" }
+        var req = URLRequest(url: Engine.releasesAPI, timeoutInterval: 15)
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue("SoundmapStatTools", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req), (resp as? HTTPURLResponse)?.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let tag = json["tag_name"] as? String else {
+            if manual { updateStatus = "Couldn't reach GitHub. Try again later." }
+            return
+        }
+        let v = tag.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
+        let url = (json["html_url"] as? String).flatMap(URL.init(string:)) ?? Engine.releasesPage
+        Store.set(Date().timeIntervalSince1970, "lastUpdateCheck"); Store.set(v, "latestVersion"); Store.set(url.absoluteString, "latestURL")
+        if Engine.isNewer(v, than: Engine.appVersion) {
+            if updateAvailable?.version != v { note("Version \(v) is available on GitHub.") }
+            updateAvailable = UpdateInfo(version: v, url: url)
+            updateStatus = "Version \(v) is available."
+        } else {
+            updateAvailable = nil
+            updateStatus = "You have the latest version (\(Engine.appVersion))."
+        }
+    }
+
+    static var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0" }
+
+    static func isNewer(_ a: String, than b: String) -> Bool {
+        let x = a.split(separator: ".").map { Int($0) ?? 0 }, y = b.split(separator: ".").map { Int($0) ?? 0 }
+        for i in 0..<max(x.count, y.count) {
+            let p = i < x.count ? x[i] : 0, q = i < y.count ? y[i] : 0
+            if p != q { return p > q }
+        }
+        return false
+    }
+
+    // MARK: History, run summaries and schedule
+
+    var lifeCounters: [Int] { [lifeQuests, lifeMerged, lifeTrades, lifeOffers, lifeRerolls, lifeSold] }
+
+    /// Keeps today's start/end lifetime totals so the History chart can show per-day numbers.
+    func recordDay() {
+        let key = DayStats.key(Date()), cur = lifeCounters
+        if var d = days[key] {
+            guard d.end != cur else { return }
+            d.end = cur; days[key] = d
+        } else {
+            let prev = days.keys.filter { $0 < key }.max().flatMap { days[$0]?.end } ?? cur
+            days[key] = DayStat(start: prev.count == cur.count ? prev : cur, end: cur)
+        }
+        DayStats.save(days)
+    }
+
+    func summarizeRun(_ why: String) {
+        guard let started = runStartedAt else { return }
+        let r = RunSummary(start: started, end: Date(), mode: mode.rawValue, quests: questsDone, merged: songsMerged,
+                           trades: tradesDone, offers: offersPosted, rerolls: rerollsDone, sold: soldCount, soldCoins: soldCoins,
+                           spent: spent, shinies: shiniesThisRun, popups: popupsHandled, tapFixes: tapsLearnedThisRun, why: why,
+                           pulls: mode == .drops ? drops - dropsAtStart : nil,
+                           misreads: healthMisreads, unknown: healthUnknown, refused: healthRefused, recovered: healthRecovered)
+        recordDay()
+        guard r.duration >= 30 else { return }
+        Runs.append(r); runs.append(r)
+        if runs.count > 200 { runs.removeFirst(runs.count - 200) }
+        note("Run summary: \(r.line)")
+    }
+
+    /// Start or stop at the hours set in Settings → Quests → Schedule (checked every couple of seconds).
+    func scheduleTick() {
+        let now = Date(), cal = Calendar.current
+        let h = cal.component(.hour, from: now), m = cal.component(.minute, from: now)
+        let day = DayStats.key(now)
+        func once(_ tag: String, _ act: () -> Void) {
+            let k = "\(day)-\(tag)"
+            guard lastScheduleAction != k else { return }
+            lastScheduleAction = k; Store.set(k, "lastScheduleAction"); act()
+        }
+        if startAtOn, !running, h == startAtHour, m < 10, screenOK, axOK {
+            once("start\(h)") {
+                if let m = Mode(rawValue: scheduleMode.capitalized) { mode = m }
+                note("Schedule: starting \(mode.rawValue.lowercased()) at \(hourText(h))"); start()
+            }
+        }
+        // Double XP ended: say what it earned, and switch back if the bot switched modes for it.
+        let dbl = XPTracker.shared.doubleActive
+        if doubleWasOn && !dbl {
+            note("✴️ Double XP is over — +\(XPTracker.shared.eventXP.formatted()) XP counted during the event")
+            if let back = modeBeforeDoubleXP {
+                modeBeforeDoubleXP = nil
+                if running && mode != back { stop("Double XP over: switching back to \(back.rawValue)."); mode = back; start() }
+            }
+        }
+        doubleWasOn = dbl
+        if stopAtOn, running, h == stopAtHour, m < 10 {
+            once("stop\(h)") { stop("Schedule: stopped at \(hourText(h)).") }
+        }
+    }
+
+    func hourText(_ h: Int) -> String {
+        var c = DateComponents(); c.hour = h; c.minute = 0
+        return Calendar.current.date(from: c).map { $0.formatted(date: .omitted, time: .shortened) } ?? "\(h):00"
     }
 
     private func holdOff(_ seconds: Double, _ why: String) {
@@ -2367,17 +4536,33 @@ final class Engine: ObservableObject {
             }
             s = await read(img, accurate: true)
             lastFrame = (img, s.hits)
-            if s.collectButton != nil && (s.rarity == nil || s.title == nil) { snapshot("card-unreadable") }
+            FramePixelCache.drop(); Blackbox.add(img, s.hits)
+            if s.collectButton != nil && (s.rarity == nil || s.title == nil) && EventScreen.read(s.hits) == nil { snapshot("card-unreadable") }
             lastDetailRead = Date()
             updateTopBar(s)
-            if let b = s.balance {
+            // A balance that jumps far from the last one is usually a misread (2,409,552 read as "20" stopped a run):
+            // it's only believed once a second read agrees.
+            var readBalance = s.balance
+            if let b0 = s.balance, let old = balance {
+                let fell = old - b0, rose = b0 - old
+                if fell > max(1000, 3 * (pendingPrice ?? 100)) || rose > max(5000, old / 2) {
+                    if let sus = balanceSuspect, abs(sus - b0) <= max(5, b0 / 50) { balanceSuspect = nil }
+                    else { balanceSuspect = b0; healthMisreads += 1; Debug.log("balance read \(b0) looks wrong (was \(old)) — waiting for a second read"); readBalance = nil }
+                } else { balanceSuspect = nil }
+            }
+            if let b = readBalance {
                 if startBalance == nil { startBalance = b; note("Starting balance: \(fmt(b)) coins") }
                 if let before = balanceBeforeOpen, case .searching = phase, b != before {
                     let actual = before - b + pendingSale
                     if let p = pendingPrice, p != actual {
-                        note("⚠︎ Balance says that drop cost \(fmt(actual)), button said \(fmt(p))")
-                        // Count what was really paid, so the budget stays right.
-                        if actual > p { spent += actual - p; lifeSpent += actual - p }
+                        if actual < 0 || actual > p * 3 {
+                            // Coins came in from elsewhere (an event prize, a sale) or the number was misread: not a price.
+                            Debug.log("balance change \(actual) doesn't fit a \(p)-coin drop — not counted")
+                        } else {
+                            note("⚠︎ Balance says that drop cost \(fmt(actual)), button said \(fmt(p))")
+                            // Count what was really paid, so the budget stays right.
+                            if actual > p { spent += actual - p; lifeSpent += actual - p }
+                        }
                     }
                     balanceBeforeOpen = nil; pendingPrice = nil; pendingSale = 0
                 }
@@ -2389,11 +4574,15 @@ final class Engine: ObservableObject {
 
         let now = Date()
         if await handlePopup(s.hits, img, win) { return }
+        if await watchDoubleXP(s.hits, win) { return }
+        if await eventRewardTick(s.hits, img, win) { return }
         if holdingOff(now) { return }
         switch phase {
 
         case .searching:
             if s.collectButton != nil { await handleCard(s, win); return }   // card already up
+            // Stop rules (pulls, cooldown, time) — only between drops, never while a paid card may still be coming.
+            if now >= holdOpenUntil, let why = dropStopReason(now) { stop(why); return }
             guard s.openButton != nil, needsDetail else { skipSignature = nil; return }
             let o = s.openButton!
             if let reason = skipReason(s) {
@@ -2409,9 +4598,13 @@ final class Engine: ObservableObject {
             skipSignature = nil
             let cost = s.openCost ?? 0
             if budget > 0, spent + cost > budget { stop("Budget reached: spent \(fmt(spent)) of \(fmt(budget))."); return }
+            if keepCoins > 0, let b = balance, b - cost < keepCoins {
+                stop("Keeping at least \(fmt(keepCoins)) coins: \(fmt(b)) left, this drop costs \(fmt(cost))."); return
+            }
             if let b = balance, b < cost { stop("Not enough coins (\(fmt(b)) < \(fmt(cost)))."); return }
             guard now >= holdOpenUntil else { return }   // a paid drop's card may still be coming
             balanceBeforeOpen = balance
+            dropOpenedAt = Date()
             pendingPrice = cost
             openCharged = false
             cycleStart = now
@@ -2467,14 +4660,23 @@ final class Engine: ObservableObject {
                     cycleStart = nil
                 }
                 phase = .searching
-                if maxDrops > 0, drops >= maxDrops { stop("Done: pulled \(drops) drops.") }
+                if let why = dropStopReason(now) { stop(why) }
             }
         }
     }
 
     /// A new card is showing: record it, then sell or collect it.
+    /// True the first time the bot sees a song by this artist (checked against every song it has recorded).
+    func isNewArtist(_ artist: String?) -> Bool {
+        guard let a = artist.map(squash), !a.isEmpty else { return false }
+        if knownArtists == nil { knownArtists = Set(knownSongs.compactMap { $0.split(separator: "|", omittingEmptySubsequences: false).last.map(String.init) }) }
+        return knownArtists!.insert(a).inserted
+    }
+
     private func handleCard(_ s: Screen, _ win: SCWindow) async {
-        drops += 1; lifePulls += 1
+        // An event prize song wasn't paid for: it's not a drop pull.
+        if !noteEventSong(s, lastFrame?.0) { drops += 1; lifePulls += 1 }
+        let newArtist = isNewArtist(s.artist)
         let r = s.rarity ?? "Unknown"
         let g = s.genre ?? "Unknown"
         rarityCounts[r, default: 0] += 1
@@ -2494,12 +4696,15 @@ final class Engine: ObservableObject {
         if let img = lastFrame?.0, let chip = s.rarityHit {
             let sc = shinyCheck(chip, in: img)
             if sc == .shiny {
-                rememberShiny(s.title, where: "drop")
+                rememberShiny(s.title, artist: s.artist, where: "drop")
                 notify(.rare, "✨ Shiny pulled!", "\(s.title ?? "?") — \(s.artist ?? "?")")
             }
+            if sc == .unsure { noteMaybeShiny(s.title, artist: s.artist) }
             if sc != .normal { kept = true }
         }
-        if isShinyKnown(s.title) { kept = true }
+        if isShinyKnown(s.title, artist: s.artist) { kept = true }
+        let pulledShiny = isShinyKnown(s.title, artist: s.artist) && !isMaybeShiny(s.title, artist: s.artist)
+        if let img = lastFrame?.0 { addToShowcase(img, s, source: "Drop") }
         let name = "\(kept ? "★ " : "")\(s.title ?? "?") — \(s.artist ?? "?") [\(r) · \(g)]"
 
         // Never sell kept rarities. Otherwise sell during a cooldown, duplicates, and cards worth enough.
@@ -2526,6 +4731,9 @@ final class Engine: ObservableObject {
             phase = .collecting(since: Date(), tries: 1)
         }
 
+        // XP: songs count when collected from a drop (Soundmap's rule), plus a new artist seen.
+        if action == "collected" { XPTracker.shared.add(XP.song(r, shiny: pulledShiny), "Drops", "\(pulledShiny ? "Shiny " : "")\(r) song") }
+        if newArtist { XPTracker.shared.add(XP.newArtist, "Drops", "New artist: \(s.artist ?? "?")") }
         let p = Pull(t: Date().timeIntervalSince1970, cost: pendingPrice ?? 0, rarity: r, genre: g,
                      title: s.title ?? "", artist: s.artist ?? "", sell: s.sellValue, action: action)
         history.append(p)
@@ -2561,6 +4769,7 @@ extension Engine {
             lastQuickKey = quickKey; keyChangedAt = now
             if unstableSince == nil { unstableSince = now }
         }
+        reviewLastPress(quickKey, now)
         // Patience: after a tap, give the game time to react, then let the new screen finish loading.
         let sinceTap = now.timeIntervalSince(lastTapAt)
         if sinceTap < speed.afterTap { return }
@@ -2569,10 +4778,43 @@ extension Engine {
            now.timeIntervalSince(unstableSince ?? now) < 2.5 { return }            // still loading (a screen that never stops moving gets through after 2.5 s)
         let hits = await Task.detached(priority: .userInitiated) { (try? recognizeText(in: img)) ?? [] }.value
         lastFrame = (img, hits)
+        FramePixelCache.drop()
+        Blackbox.add(img, hits)
 
         unstableSince = nil
 
         if await handlePopup(hits, img, win) { return }
+        if await watchDoubleXP(hits, win) { return }
+        if await eventRewardTick(hits, img, win) { return }
+        // "Are you sure to quicksell this song for coins?" (No / Yes) after pressing "Sell for" on a reward card.
+        // The game splits the question over two lines, so any line mentioning quicksell / want to sell counts.
+        if sellJob == nil, hits.contains(where: { $0.low.contains("quicksell") || $0.low.contains("quick sell")
+                                               || $0.low.contains("want to sell") || $0.low.contains("sell this") }) {
+            unknownSince = nil
+            let yes = hits.first(where: { ["yes", "sell", "confirm"].contains($0.low) && $0.box.midY < 0.8 && $0.box.midY > 0.1 })
+            let no = hits.first(where: { ["no", "cancel"].contains($0.low) && $0.box.midY < 0.8 && $0.box.midY > 0.1 })
+            let sale = pendingRewardSale
+            // Last look before it's final: the song must not be a shiny we know of, and the bot must have asked to sell it.
+            let known = sale.map { isShinyKnown($0.title, artist: $0.artist) } ?? true
+            if let b = yes, let sale, now.timeIntervalSince(rewardSellAt) < 15, !known {
+                pendingRewardSale = nil; rewardSellAt = .distantPast
+                note("Confirming the quicksell of \(sale.title ?? "?") — \(sale.artist ?? "?") [\(sale.rarity ?? "?")] for \(fmt(sale.coins)) coins")
+                if await press(b, in: win) {
+                    soldCount += 1; soldCoins += sale.coins; lifeSold += 1; lifeSoldCoins += sale.coins
+                    ArtistBook.shared.rewardSold(sale.artist ?? "")
+                    QuestLog.add(["event": "reward-sold", "artist": sale.artist ?? "", "title": sale.title ?? "",
+                                  "rarity": sale.rarity ?? "", "coins": sale.coins])
+                }
+                await settle(); return
+            }
+            if let b = no {
+                note(known && sale != nil ? "⚠︎ That song is a known shiny — not quickselling it" : "Closing a quicksell popup the bot didn't ask for")
+                pendingRewardSale = nil; rewardSellAt = .distantPast
+                await press(b, in: win); await settle(); return
+            }
+            return
+        }
+        if pendingRewardSale != nil, now.timeIntervalSince(rewardSellAt) > 15 { pendingRewardSale = nil }
         if holdingOff(now) { return }
 
         var moved: Bool?
@@ -2605,18 +4847,57 @@ extension Engine {
                     }
                     return
                 }
+                // A card the bot may sell: look at its chip on 3 frames ≥ 0.4 s apart before deciding (the shiny glow
+                // pulses, so one dim frame can look plain). Any frame that isn't clearly plain keeps the card.
+                let mightSell = sellFullCatalogRewards && s.sellButton != nil
+                    && ["common", "uncommon", "rare"].contains((s.rarity ?? "").lowercased())
+                    && (fullCatalog.contains(squash(s.artist ?? "")) || currentQuest.map { fullCatalog.contains(squash($0.artist)) } == true
+                        || ArtistBook.shared.nearFull(s.artist ?? "") || currentQuest.map { ArtistBook.shared.nearFull($0.artist) } == true)
+                if mightSell {
+                    let look: ShinyCheck = s.rarityHit.map { shinyCheck($0, in: img) } ?? .unsure
+                    if look == .shiny, !isShinyKnown(s.title, artist: s.artist) { rememberShiny(s.title, artist: s.artist, where: "quest reward (sell check)") }
+                    if look == .unsure { noteMaybeShiny(s.title, artist: s.artist) }
+                    if sellLooks.key != cardKey { sellLooks = (cardKey, look == .normal ? 1 : -1, now); return }
+                    if sellLooks.count >= 1 && sellLooks.count < 3 {
+                        if now.timeIntervalSince(sellLooks.at) < 0.4 { return }
+                        sellLooks = (cardKey, look == .normal ? sellLooks.count + 1 : -1, now)
+                        if sellLooks.count < 3 && sellLooks.count > 0 { return }
+                    }
+                }
                 lastCardKey = cardKey; lastCardAt = now; lastCardRetries = 0; lastCardSold = false
                 if s.rarity == nil || s.title == nil { snapshot("card-unreadable") }
                 recordReceived(s)
                 let artistForShot = currentQuest?.artist
                 let cardShiny: ShinyCheck = s.rarityHit.map { shinyCheck($0, in: img) } ?? .unsure
                 if cardShiny == .shiny {
-                    rememberShiny(s.title, where: "quest reward"); note("✨ Shiny reward: \(s.title ?? "?") — keeping it")
+                    rememberShiny(s.title, artist: s.artist, where: "quest reward"); note("✨ Shiny reward: \(s.title ?? "?") — keeping it")
                     notify(.rare, "✨ Shiny received!", "\(s.title ?? "?") — \(s.artist ?? "?")")
                 }
-                // Quest rewards are always kept: the bot never sells a song it got from a quest.
-                saveRewardShot(img, s, quest: artistForShot, sold: false)
-                await press(c, in: win)
+                // Quest rewards are kept — except, when switched on, a plain Common/Uncommon/Rare from an artist whose
+                // catalog is complete: selling it keeps their quests going without a trip to the artist page.
+                let cardArtist = squash(s.artist ?? artistForShot ?? "")
+                if mightSell, sellLooks.key == cardKey, sellLooks.count < 0, cardShiny != .shiny {
+                    note("Keeping \(s.title ?? "?") — its chip didn't look plain on every check (could be a shiny)")
+                }
+                let sellableRarity = ["common", "uncommon", "rare"].contains((s.rarity ?? "").lowercased()) && !isKept(s.rarity ?? "Epic")
+                if sellFullCatalogRewards, !cardArtist.isEmpty, mightSell,
+                   sellableRarity, cardShiny == .normal, sellLooks.key == cardKey, sellLooks.count >= 3,
+                   !isShinyKnown(s.title, artist: s.artist), let sb = s.sellButton {
+                    let v = s.sellValue ?? 0
+                    note("Selling \(s.title ?? "?") — \(s.artist ?? "?") [\(s.rarity ?? "?")] for \(fmt(v)) coins (full catalog: keeps their quests going; chip checked plain on 3 frames)")
+                    saveRewardShot(img, s, quest: artistForShot, sold: true)
+                    lastCardSold = true; rewardSellAt = now
+                    pendingRewardSale = (s.title, s.artist, s.rarity, v)
+                    await press(sb, in: win)
+                } else {
+                    saveRewardShot(img, s, quest: artistForShot, sold: false)
+                    // Kept a reward from an artist the bot made room for: one free spot fewer.
+                    if let a = s.artist ?? artistForShot, let left = ArtistBook.shared.rewardKept(a) {
+                        note(left == 0 ? "🧠 \(a)'s catalog is full again — the bot will make room when their next quest finishes"
+                                       : "🧠 \(a) is now \(left) song\(left == 1 ? "" : "s") from a full catalog")
+                    }
+                    await press(c, in: win)
+                }
                 if currentQuest != nil {
                     switch qphase {
                     case .confirming, .afterMerge: finishQuest()
@@ -2637,6 +4918,8 @@ extension Engine {
                 snapshot("home-screen")
                 note("Soundmap was closed — reopening it")
                 notify(.closed, "Soundmap was closed", "Reopening it now.")
+                await borrowInput(win)
+                defer { giveBack() }
                 if let app = win.owningApplication.flatMap({ NSRunningApplication(processIdentifier: $0.processID) }) { app.activate() }
                 try? await Task.sleep(for: .milliseconds(200))
                 if let search = hits.first(where: { $0.low.hasSuffix("search") && $0.box.midY < 0.3 }) {
@@ -2658,7 +4941,8 @@ extension Engine {
             unknownSince = nil
             note("Closing a song card")
             let f = win.frame
-            drag(from: CGPoint(x: f.midX, y: f.minY + f.height * 0.3), to: CGPoint(x: f.midX, y: f.minY + f.height * 0.85))
+            let a = CGPoint(x: f.midX, y: f.minY + f.height * 0.3), b = CGPoint(x: f.midX, y: f.minY + f.height * 0.85)
+            await borrowInput(win); await bringGameForward(win, force: true); drag(from: a, to: b); giveBack()
             await settle(); return
         }
 
@@ -2678,14 +4962,21 @@ extension Engine {
         // "Error — No track found" while claiming: that artist's whole catalog is collected; rewards can't be given.
         if hits.contains(where: { $0.low.contains("no track found") }), let ok = hits.first(where: { $0.low == "ok" }) {
             unknownSince = nil
+            // The same popup read twice (before OK took effect) must not start a second job for another artist.
+            let repeatPopup = sellJob != nil || now.timeIntervalSince(lastNoTrackAt) < 5
             lastNoTrackAt = now
-            let artist = currentQuest?.artist ?? lastQuestArtist
-            if let a = artist, a != "Current quest", !a.isEmpty, sellFromCollection {
+            let artist = currentQuest?.artist
+            if repeatPopup {
+                // already handled — just close it
+            } else if let a = artist, a != "Current quest", !a.isEmpty, sellFromCollection {
+                fullCatalog.insert(squash(a)); ArtistBook.shared.catalogFull(a)
+                QuestLog.add(["event": "catalog-full", "artist": a, "action": "sell 2"])
                 note("\(a): full catalog collected (No track found) — selling 2 of their songs to keep the quest going")
                 sellJob = SellJob(artist: a, questKey: currentQuest?.key)
                 pickedRows = []
             } else if let a = artist, a != "Current quest", !a.isEmpty {
-                completeArtists.insert(squash(a))
+                completeArtists.insert(squash(a)); fullCatalog.insert(squash(a)); ArtistBook.shared.catalogFull(a)
+                QuestLog.add(["event": "catalog-full", "artist": a, "action": "skip"])
                 note("⚠︎ \(a): full catalog collected (No track found) — skipping their quests from now on")
             } else {
                 note("⚠︎ No track found — that artist's catalog is complete")
@@ -2999,19 +5290,23 @@ extension Engine {
         recoverStep += 1
         questStatus = "Finding my way back… (try \(recoverStep))"
         if let m = tabButton("map", hits) { note("Recovering: tapping Map"); await press(m, in: win); await settle(); return }
-        switch recoverStep % 6 {
-        case 4:
-            let p = outsidePopupPoint(hits)
-            note("Recovering: tapping just outside the popup"); await tapAt(p.x, p.y, in: win)
-        case 5: note("Recovering: pressing Esc"); dismiss(win)
+        // Lost for a long time: stop guessing and let you look (guessed taps on an unknown screen can land on a buy button).
+        if recoverStep >= 12, !paused {
+            snapshot("still-lost"); Blackbox.save(label: "lost")
+            paused = true; pausedAt = now
+            note("⏸ Paused: I couldn't get back to a screen I know after 12 tries. Go back to the map in the game, then press Resume.")
+            notify(.stuck, "Soundmap Stat Tools paused", "It couldn't find its way back to a known screen. Go to the map, then resume.")
+            recoverStep = 0; return
+        }
+        switch recoverStep % 4 {
+        case 3: note("Recovering: pressing Esc"); dismiss(win)
         default:
             let p = backArrowPoint(hits)
             note("Recovering: tapping the back arrow")
             await tapAt(p.x, p.y, in: win)
         }
         await settle()
-        if recoverStep % 12 == 0 { snapshot("still-lost") }
-        if recoverStep == 10 { notify(.stuck, "Soundmap Stat Tools is stuck", "It's been trying to get back to a known screen for a while. A snapshot was saved.") }
+        if recoverStep == 6 { snapshot("still-lost") }
     }
 
     private func goToMap(_ hits: [TextHit], _ win: SCWindow) async {
@@ -3041,7 +5336,7 @@ extension Engine {
             let name = hits.first { $0.box.midY < done.box.midY && $0.box.midY > done.box.midY - 0.05 }?.text
                 .trimmingCharacters(in: CharacterSet(charactersIn: ": ")) ?? "someone"
             let key = "done|" + name + "|" + hits.filter { match($0.text, in: cats.rarities) == nil }.prefix(8).map(\.text).joined()
-            if !tradeRecorded.contains(key) { tradeRecorded.insert(key); tradesDone += 1; lifeTrades += 1; traders.insert(name); note("✓ Trade completed with \(name)"); publishWidget(force: true); notify(.trades, "🤝 Trade completed", "With \(name)") }
+            if !tradeRecorded.contains(key) { tradeRecorded.insert(key); tradesDone += 1; lifeTrades += 1; if !traders.contains(name) && name != "someone" { XPTracker.shared.add(XP.newTrader, "Trades", "New trader") }; traders.insert(name); note("✓ Trade completed with \(name)"); publishWidget(force: true); notify(.trades, "🤝 Trade completed", "With \(name)") }
         }
         // Trade requests take a couple of seconds to load after a refresh.
         if now.timeIntervalSince(inboxRefreshAt) < 2.5 { questStatus = "Waiting for trade requests to load…"; return }
@@ -3119,7 +5414,10 @@ extension Engine {
         inventoryChangedAt = Date()
         publishWidget(force: true)
         notify(.trades, "🤝 Trade with \(t.from ?? "someone")", "Their \(t.theirs.joined(separator: "+")) for your \(t.mine.isEmpty ? "nothing" : t.mine.joined(separator: "+"))")
-        if let f = t.from { traders.insert(f) }
+        if let f = t.from {
+            if !traders.contains(f) { XPTracker.shared.add(XP.newTrader, "Trades", "New trader") }
+            traders.insert(f)
+        }
     }
 
     // MARK: market offers
@@ -3303,6 +5601,10 @@ extension Engine {
     }
 
     private func onQuestList(_ v: QuestView, _ win: SCWindow, _ now: Date, _ moved: Bool?) async {
+        // Just tapped "Claim" on a card: give the reward a moment to come up before counting the quest as done.
+        if case .afterMerge(let since) = qphase, claimingTrade, currentQuest?.claimButton != nil, now.timeIntervalSince(since) < 3 {
+            questStatus = "Claiming…"; return
+        }
         if case .afterMerge = qphase { finishQuest() }
         if case .roundWait(let until) = qphase {
             if now < until { await leaveQuestList(v, win); return }        // idle on the map, not here
@@ -3354,9 +5656,11 @@ extension Engine {
             _ = why
         }
         readyQuestsSeen = v.quests.filter { $0.ready && !isIgnored($0) }.count
+        passSeen.formUnion(v.quests.map(\.key))
         // Finished quests (green ✓) first: open them and claim the reward.
         // (The quest just finished can still show ✓ for a moment while the list refreshes — skip it for 30 s.)
         if let q = v.quests.first(where: { $0.ready && !isIgnored($0) && !completeArtists.contains(squash($0.artist))
+                                           && (falseReady[$0.key].map { now.timeIntervalSince($0) > 1800 } ?? true)
                                            && !(($0.key == lastFinishedKey || squash($0.artist) == squash(lastQuestArtist ?? "")) && now.timeIntervalSince(lastQuestFinishedAt) < 30)
                                            && (claimTried[$0.key].map { now.timeIntervalSince($0) > 60 } ?? true) }) {
             claimTried[q.key] = now
@@ -3368,6 +5672,14 @@ extension Engine {
             questTitle = "\(q.artist) — claiming reward"; questAdded = 0; questNeeded = 0
             questStatus = "Claiming \(q.artist)…"
             rowTapAt = now; rowTapRetries = 0
+            if let c = q.claimButton {
+                // "Claim" on the card: the reward comes straight up, no quest page in between.
+                note("\(q.artist): tapping Claim on the quest card")
+                claimVisit = false; claimingTrade = true
+                await press(c, in: win)
+                qphase = .afterMerge(since: now)
+                await settle(); return
+            }
             await press(q.hit, in: win)
             qphase = .filling(taps: 0, scrolls: 0)
             await settle(); return
@@ -3389,21 +5701,31 @@ extension Engine {
             await settle(); return
         }
 
+        if now < listWaitUntil { questStatus = "Waiting for more quests to load…"; return }
         if moved == false || v.signature == lastListSignature { listStale += 1 } else { listStale = 0 }
         lastListSignature = v.signature
-        if listStale >= 2 {
-            let until = now.addingTimeInterval(Double(questRetryMin) * 60)
+        // The list didn't move. Before deciding this is the bottom: give the game time to load more quests
+        // (compared again after the wait), then try a drag instead of the scroll wheel. A third still list ends the pass.
+        if listStale == 1 { listWaitUntil = now.addingTimeInterval(2.5); questStatus = "Waiting for more quests to load…"; return }
+        if listStale >= 3 {
+            let constant = questRetryMin == 0
+            let until = now.addingTimeInterval(constant ? 2 : Double(questRetryMin) * 60)
             logPassSummary(now)
             let noSongs = skipKind.values.filter { $0 == "nosongs" }.count
             rememberedQuests = triedAt.filter { now.timeIntervalSince($0.value) < 6 * 3600 }.count
-            note("Checked every quest — nothing doable right now (remembering \(rememberedQuests) quests, \(noSongs) need songs you don't have yet; they're re-tried when a new song arrives). Next look at \(clock(until)).")
+            let seen = passSeen.count
+            if constant {
+                note("Went through all \(seen) quests on the list — starting again from the top (re-check: constant).")
+            } else {
+                note("Checked all \(seen) quests on the list — nothing doable right now (\(noSongs) need songs you don't have yet; they're re-tried when a new song arrives). Next look at \(clock(until)).")
+            }
             qphase = .roundWait(until: until)
-            listStale = 0
+            listStale = 0; passSeen = []; passStartedAt = now
             await leaveQuestList(v, win); return
         }
-        questStatus = "Looking for a quest I can do…"
+        questStatus = "Looking for a quest I can do… (\(passSeen.count) quests looked at)"
         scrollCheck = (v.hits, true)
-        await scroll(win, down: true)
+        if listStale == 2 { await dragScroll(win, down: true) } else { await scroll(win, down: true, ticks: 11) }
         await settle()
     }
 
@@ -3520,13 +5842,134 @@ extension Engine {
         if rerolls > 0, title == lastRerollTitle, Date().timeIntervalSince(lastRerollAt) < 1.5 { return true }
         if rerolls > 0 && title != lastRerollTitle { rerollPopupStrikes = 0 }   // the last re-roll worked
         rerolls += 1; rerollsDone += 1; lifeRerolls += 1
-        lastRerollAt = Date(); lastRerollTitle = title
+        lastRerollAt = Date(); lastRerollTitle = title; noSongsSeenAt = nil
         if rerolls == 1 || rerolls % 10 == 0 { note("Re-rolling \(q.artist) (\(why)) — \(rerolls)") }
         questStatus = "Re-rolling \(q.artist)… \(rerolls)"
         questNeeds = nil
         await press(r, in: win)
         qphase = .filling(taps: 0, scrolls: 0)
         await fastRerolls(q, button: r, win: win, from: title)
+        return true
+    }
+
+    /// Trader+ and re-rolls left, but the Re-roll button wasn't read this time: true while it's still worth waiting
+    /// (up to 3 s) for it to show, so a doable re-roll isn't given up on.
+    private func waitForReroll(_ q: QuestRow, _ now: Date) async -> Bool {
+        guard traderPlus, !rerollBlocked, rerolls < maxRerolls else { noSongsSeenAt = nil; return false }
+        if noSongsSeenAt == nil { noSongsSeenAt = now }
+        if now.timeIntervalSince(noSongsSeenAt!) < 3 { questStatus = "\(q.artist): not enough songs — looking for Re-roll…"; return true }
+        snapshot("reroll-not-found")
+        note("⚠︎ \(q.artist): couldn't see the Re-roll button for 3 s — leaving the quest for now")
+        noSongsSeenAt = nil
+        return false
+    }
+
+    /// Double XP: the map banner ("DOUBLE XP HOUR · 08:36:44 Left") switches the XP multiplier on for that long, and
+    /// the info popup about it ("During the double XP event…") is closed with Got it! True when it pressed something.
+    func watchDoubleXP(_ hits: [TextHit], _ win: SCWindow) async -> Bool {
+        if hits.contains(where: { $0.low.contains("double xp event") || $0.low.contains("double amount the xp") || $0.low.contains("base level xp") }),
+           let ok = hits.first(where: { $0.low.hasPrefix("got it") }) {
+            unknownSince = nil
+            if !XPTracker.shared.doubleActive { XPTracker.shared.sawDoubleXP(left: nil) }
+            note("✴️ Double XP event info — pressing Got it!")
+            await press(ok, in: win); await settle(); return true
+        }
+        if let left = XPTracker.doubleXPBanner(hits) {
+            let x = XPTracker.shared
+            if x.sawDoubleXP(left: left) {
+                planDoubleXPSwitch()
+                note("✴️ Double XP is on\(left.map { " for \(Int($0) / 3600) h \(Int($0) % 3600 / 60) min" } ?? "") — XP counts \(x.multiplierText) until it ends")
+            }
+        }
+        return false
+    }
+
+    /// Double XP just started: switch modes if you chose that in Settings (switched back when it ends).
+    func planDoubleXPSwitch() {
+        guard running, doubleXPSwitch != "keep", let target = Mode(rawValue: doubleXPSwitch.capitalized), target != mode else { return }
+        let from = mode
+        DispatchQueue.main.async { [self] in
+            guard running else { return }
+            modeBeforeDoubleXP = from
+            stop("Double XP: switching from \(from.rawValue) to \(target.rawValue) for the event.")
+            mode = target; start()
+        }
+    }
+
+    /// A song card right after an event's "You found …" screen is that event's prize: save it to Event rewards.
+    /// True when it was one (so it isn't counted as a paid drop).
+    @discardableResult
+    func noteEventSong(_ s: Screen, _ img: CGImage?) -> Bool {
+        // Only a card that replaces the event screen itself counts: seen within 4 s of it, with no drop opened since.
+        guard let f = eventFound, Date().timeIntervalSince(eventSeenAt) < 4, eventSeenAt > dropOpenedAt, s.title != nil else { return false }
+        let name = "\(s.title ?? "?") — \(s.artist ?? "?")"
+        let pic = eventPicture ?? img.flatMap { EventRewards.savePicture($0) }
+        let r = EventReward(id: UUID().uuidString, date: Date(), event: f.event, found: f.item.isEmpty ? nil : f.item,
+                            prize: name, amount: nil, kind: "song", file: pic?.file, tint: pic?.tint ?? "#E0453A")
+        eventRewards.insert(r, at: 0); EventRewards.write(eventRewards)
+        QuestLog.add(["event": "event-reward", "name": f.event, "found": f.item, "prize": name, "rarity": s.rarity ?? ""])
+        note("🎁 \(f.event) event: won a song — \(name) [\(s.rarity ?? "?")] — saved to Stats")
+        eventFound = nil; eventPicture = nil
+        return true
+    }
+
+    /// Seasonal event screens: Continue past "You found …", note the prize and Collect it. True when one was on screen.
+    func eventRewardTick(_ quickHits: [TextHit], _ img: CGImage, _ win: SCWindow) async -> Bool {
+        guard EventScreen.read(quickHits) != nil else { eventUnknownSince = nil; return false }
+        unknownSince = nil
+        let now = Date()
+        if now.timeIntervalSince(eventPressAt) < 2.5 { return true }       // the last tap is still taking effect
+        // Drops reads the screen quickly (and roughly): read an event screen properly before noting the prize.
+        let full = await Task.detached(priority: .userInitiated) { (try? recognizeText(in: img)) ?? [] }.value
+        let hits = full.isEmpty ? quickHits : full
+        lastFrame = (img, hits)
+        // The prize can be a song: its card fades in over the event screen. Once it's a plain song card, the normal
+        // card handling takes it (and it's saved as this event's prize there).
+        guard let ev = EventScreen.read(hits) else { return false }
+        eventSeenAt = now
+        switch ev.page {
+        case .found(let item):
+            eventUnknownSince = nil
+            if eventFound?.item != item || now.timeIntervalSince(eventFound!.at) > 60 {
+                note("🎁 \(ev.event) event: found \(item.isEmpty ? "a prize" : item) — continuing")
+                eventPicture = EventRewards.savePicture(img)
+            }
+            eventFound = (ev.event, item, now)
+            questStatus = "\(ev.event) event: opening the \(item.isEmpty ? "prize" : item)…"
+        case .won(let prize):
+            eventUnknownSince = nil
+            let name = prize.isEmpty ? "a prize" : prize
+            let dup = eventRewards.first.map { $0.prize == name && now.timeIntervalSince($0.date) < 30 } ?? false
+            if !dup {
+                let pic = eventPicture ?? EventRewards.savePicture(img)
+                let found = eventFound.flatMap { now.timeIntervalSince($0.at) < 120 ? $0.item : nil }
+                let r = EventReward(id: UUID().uuidString, date: now, event: ev.event, found: found, prize: name,
+                                    amount: firstNumber(name), kind: EventScreen.kind(of: name), file: pic?.file, tint: pic?.tint ?? "#E0453A")
+                eventRewards.insert(r, at: 0)
+                if eventRewards.count > 500 { eventRewards = Array(eventRewards.prefix(500)) }
+                EventRewards.write(eventRewards)
+                // Coins won here land in the balance: credit them so the next drop's cost check isn't thrown off.
+                if r.kind == "coins", let a = r.amount, mode == .drops { pendingSale += a }
+                QuestLog.add(["event": "event-reward", "name": ev.event, "found": found ?? "", "prize": name])
+                note("🎁 \(ev.event) event: won \(name)\(found.map { " from the \($0)" } ?? "") — saved to Stats, collecting")
+                notify(.rare, "🎁 \(ev.event) reward", "You won \(name)")
+                eventPicture = nil; eventFound = nil
+            }
+            questStatus = "\(ev.event) event: collecting \(name)…"
+        case .unknown:
+            if eventUnknownSince == nil {
+                eventUnknownSince = now
+                note("🎁 \(ev.event) event screen the bot doesn't know yet — \(ev.button.map { "pressing \($0.text)" } ?? "waiting")")
+                snapshot("event-screen")
+            }
+            if ev.button == nil, now.timeIntervalSince(eventUnknownSince!) > 20 {
+                eventUnknownSince = now.addingTimeInterval(600)
+                notify(.stuck, "\(ev.event) event screen", "The bot doesn't know this event screen — close it to let it continue.")
+            }
+        }
+        guard let b = ev.button else { return true }
+        eventPressAt = now
+        if await press(b, in: win) { await settle() }
         return true
     }
 
@@ -3548,12 +5991,27 @@ extension Engine {
         case .filling(let taps, let scrolls):
             let title = v.title ?? ""
             let lowTitle = title.lowercased()
+            if claimVisit && v.openButton == nil && lowTitle.hasPrefix("merge") && claimWaitStart.map({ now.timeIntervalSince($0) > 1.5 }) == true
+                && v.hits.contains(where: { $0.low == "filters" || $0.low.contains("no songs to merge") }) {
+                // The ✓ on the list was a misread: this is an ordinary merge quest still waiting for songs. Work it normally.
+                note("\(q.artist): not finished after all (the ✓ was misread) — working on the quest instead")
+                falseReady[q.key] = now
+                claimVisit = false; claimWaitStart = nil; claimScrolled = false
+                questTitle = "\(q.artist) — \(title)"; questNeeds = firstNumber(title); questNeeded = questNeeds ?? 0
+            }
             if claimVisit && v.openButton == nil {
-                // The unlock banner takes a moment to load: wait up to 4 s before giving up on this claim.
-                if claimWaitStart == nil { claimWaitStart = now }
-                if now.timeIntervalSince(claimWaitStart!) < 4 { questStatus = "Waiting for \(q.artist)'s reward to load…"; return }
+                // The unlock banner takes a moment to load: wait up to 7 s, scrolling once halfway in case the
+                // banner sits below the fold, before giving up on this claim.
+                if claimWaitStart == nil { claimWaitStart = now; claimScrolled = false }
+                let waited = now.timeIntervalSince(claimWaitStart!)
+                if waited > 3.5 && !claimScrolled {
+                    claimScrolled = true; questStatus = "Looking further down for \(q.artist)'s unlock button…"
+                    await scroll(win, down: true, ticks: 8); await settle(); return
+                }
+                if waited < 7 { questStatus = "Waiting for \(q.artist)'s reward to load…"; return }
                 note("\(q.artist): no unlock button appeared — will check again later")
-                claimVisit = false; claimWaitStart = nil
+                snapshot("claim-no-unlock")
+                claimVisit = false; claimWaitStart = nil; claimScrolled = false
                 abandon(q, "reward not ready yet"); await goBack(v, win); return
             }
             if v.openButton == nil { openSeenAt = nil }
@@ -3579,8 +6037,21 @@ extension Engine {
                !v.hits.contains(where: { squash($0.text).hasSuffix("reroll") && $0.box.midY < 0.2 }) {
                 questStatus = "Re-rolling \(q.artist)…"; return
             }
+            // Trader+ with "finish doable quests first": a merge quest is tried first. If there turn out to be
+            // too few songs, it's marked and re-rolled on the next visit.
+            lastDetailTitle = title
+            let hopeless = QuestStats.shared.hopeless(title)
+            if hopeless.0 && traderPlus && lastHopelessNote != q.key {
+                lastHopelessNote = q.key
+                note("🧠 \(q.artist): you've rarely had songs for “\(title)” (\(hopeless.1) tries) — re-rolling it straight away")
+            }
+            let finishFirst = traderPlus && traderFinishFirst && lowTitle.hasPrefix("merge") && skipKind[q.key] != "reroll" && !hopeless.0
+            if finishFirst && taps == 0 && scrolls == 0 && rerolls == 0 && lastFinishFirstNote != q.key {
+                lastFinishFirstNote = q.key
+                note("\(q.artist): finishing “\(title)” first (Trader+ re-rolls it only if you don't have the songs)")
+            }
             // Trader+: re-roll every quest until it becomes "Trade with ≤ X people".
-            if traderPlus && !rerollBlocked {
+            if traderPlus && !rerollBlocked && !finishFirst {
                 // (Also look at every header line, in case the "whose username starts with" part wrapped away from the title.)
                 let lettered = v.hits.contains { $0.box.midY > 0.7 && ($0.low.contains("username") || $0.low.hasPrefix("whose") || $0.low.hasPrefix("starts with")) }
                 if goodTrade(title) && !(tradeAnyName && lettered) {
@@ -3605,7 +6076,11 @@ extension Engine {
                 abandon(q, "it uses \(r) songs, which are on your never-sell list"); await goBack(v, win); return
             }
             if v.noSongs {
-                if taps == 0, await reroll(v, q, win, "no matching songs") { return }
+                if await reroll(v, q, win, "no matching songs") { return }
+                // Trader+: one read that missed the Re-roll button (the list still moving, a popup fading) isn't a reason
+                // to back out — keep looking for it for a few seconds and re-roll right here.
+                if await waitForReroll(q, now) { return }
+                if finishFirst { abandon(q, "you don't have matching songs"); skipKind[q.key] = "reroll"; await goBack(v, win); return }
                 abandon(q, "you don't have matching songs"); await goBack(v, win); return
             }
             if let o = v.openButton {
@@ -3619,8 +6094,14 @@ extension Engine {
             // Keep going past n taps while the game's own "N more songs to unlock" is still falling.
             let allowance = v.toUnlock.map { taps + $0 + 1 } ?? (n + 2)
             if taps >= max(n + 2, min(allowance, n + 8)) {
+                // Not enough songs after all: with Trader+ swap the quest for a new one here instead of leaving it
+                // (nothing has been merged — the added songs stay in your collection).
+                if await reroll(v, q, win, "not enough songs (\(questAdded) of \(n))") { return }
+                if await waitForReroll(q, now) { return }
                 snapshot("quest-not-unlocking")
-                abandon(q, "not enough eligible songs — \(v.toUnlock.map { "still \($0) more needed" } ?? "it still wasn't ready to unlock") (nothing merged)"); await goBack(v, win); return
+                abandon(q, "not enough eligible songs — \(v.toUnlock.map { "still \($0) more needed" } ?? "it still wasn't ready to unlock") (nothing merged)")
+                if finishFirst { skipKind[q.key] = "reroll" }
+                await goBack(v, win); return
             }
             if let row = cheapestFirst(v.rows.filter { usable($0) }) {
                 questStatus = "\(q.artist): adding songs \(taps + 1)/\(n)"
@@ -3633,10 +6114,14 @@ extension Engine {
                 return
             }
             if scrolls >= 3 || (scrolls > 0 && moved == false) {
-                abandon(q, "not enough eligible songs (found \(taps) of \(n))"); await goBack(v, win); return
+                if await reroll(v, q, win, "not enough songs (found \(taps) of \(n))") { return }
+                if await waitForReroll(q, now) { return }
+                abandon(q, "not enough eligible songs (found \(taps) of \(n))")
+                if finishFirst { skipKind[q.key] = "reroll"; note("\(q.artist): will re-roll this quest on the next visit (Trader+)") }
+                await goBack(v, win); return
             }
             scrollCheck = (v.hits, true)
-            await scroll(win, down: true)
+            await scroll(win, down: true, ticks: 8)
             qphase = .filling(taps: taps, scrolls: scrolls + 1)
             await settle()
 
@@ -3649,10 +6134,12 @@ extension Engine {
 
     private func due(_ key: String, _ now: Date) -> Bool {
         guard let t = triedAt[key] else { return true }
+        if skipKind[key] == "reroll" && traderPlus && !rerollBlocked { return now.timeIntervalSince(t) > 3 }   // couldn't finish it: re-roll it now
         if skipKind[key] == "nosongs" {
             // No matching songs last time: only worth another look once a new song has arrived (or after 15 min).
             return inventoryChangedAt > t || now.timeIntervalSince(t) > 15 * 60
         }
+        if questRetryMin == 0 { return t < passStartedAt }     // Constant: once per pass through the list
         return now.timeIntervalSince(t) > Double(questRetryMin) * 60
     }
 
@@ -3661,7 +6148,9 @@ extension Engine {
     func questCost(_ q: QuestRow) -> Double {
         let songs = q.kind == "merge" ? Double(firstNumber(q.requirement) ?? 40) : 60
         let tier = Double(q.moreToTier ?? 20)
-        return songs * 100 + tier + Double(1 - q.hit.box.midY)
+        // Kinds of merge quest you rarely have songs for go later in the order (learned from past quests).
+        let learned = q.kind == "merge" ? (QuestStats.shared.failRate(q.requirement) ?? 0) * 2500 : 0
+        return songs * 100 + tier + learned + Double(1 - q.hit.box.midY)
     }
 
     private func finishQuest() {
@@ -3675,12 +6164,21 @@ extension Engine {
             notify(.milestone, "✓ \(lifeQuests) quests completed", "\(questsDone) this run · \(fmt(lifeMerged)) songs merged in total")
         }
         songsMerged += n; lifeMerged += n
-        note(claimingTrade ? "✓ Quest done: claimed \(q.artist)'s trade-quest reward" : "✓ Quest done: merged \(n) songs for \(q.artist)")
+        note(claimingTrade ? "✓ Quest done: claimed \(q.artist)'s reward" : "✓ Quest done: merged \(n) songs for \(q.artist)")
+        ArtistBook.shared.questDone(q.artist)
+        XPTracker.shared.add(XP.quest, "Quests", "Quest: \(q.artist)")
+        QuestLog.add(["event": "done", "artist": q.artist, "quest": q.requirement, "title": lastDetailTitle, "kind": claimingTrade ? "trade" : "merge",
+                      "songs": n, "rerolls": rerolls])
+        if !claimingTrade && !lastDetailTitle.isEmpty { QuestStats.shared.add(lastDetailTitle, failed: false) }
+        lastDetailTitle = ""
         claimingTrade = false
         questTitle = ""; questAdded = 0; questNeeded = 0
         publishWidget(force: true)
         currentQuest = nil
         qphase = .navigate
+        if stopAfterQuests > 0 && questsDone >= stopAfterQuests {
+            stop("Schedule: finished \(questsDone) quests — stopped.")
+        }
     }
 
     private func abandon(_ q: QuestRow, _ why: String) {
@@ -3690,6 +6188,11 @@ extension Engine {
         claimingTrade = false; claimVisit = false; claimWaitStart = nil
         questTitle = ""; questAdded = 0; questNeeded = 0
         if why != "trade quest kept" { questsSkipped += 1; note("Skipping \(q.artist): \(why)") }
+        QuestLog.add(["event": why == "trade quest kept" ? "kept-trade" : "skipped", "artist": q.artist, "quest": q.requirement,
+                      "title": lastDetailTitle, "why": why, "rerolls": rerolls])
+        if QuestStats.isNoSongs(why) && !lastDetailTitle.isEmpty { QuestStats.shared.add(lastDetailTitle, failed: true) }
+        lastDetailTitle = ""
+        noSongsSeenAt = nil
         currentQuest = nil
         qphase = .navigate
     }
@@ -3701,12 +6204,21 @@ extension Engine {
         rarityCounts[r, default: 0] += 1
         genreCounts[g, default: 0] += 1
         let isKeptR = isKept(r)
+        if isNewArtist(s.artist) { XPTracker.shared.add(XP.newArtist, "Quests", "New artist: \(s.artist ?? "?")") }
+        noteEventSong(s, lastFrame?.0)
         note("\(isKeptR ? "★ " : "")Collecting \(s.title ?? "?") — \(s.artist ?? "?") [\(r) · \(g)]")
         if isKeptR { notify(.rare, "★ \(r) received!", "\(s.title ?? "?") — \(s.artist ?? "?")") }
         let p = Pull(t: Date().timeIntervalSince1970, cost: 0, rarity: r, genre: g,
                      title: s.title ?? "", artist: s.artist ?? "", sell: s.sellValue, action: "received")
         history.append(p); History.append(p)
         if let k = songKey(s.title, s.artist) { knownSongs.insert(k) }
+        // An artist skipped because nothing of theirs could be sold now has a Common/Uncommon song: their quests
+        // are back on (the bot can sell it to make room when the catalog is full).
+        if let a = s.artist, ["common", "uncommon"].contains(r.lowercased()), completeArtists.contains(squash(a)),
+           ArtistBook.shared.note(a)?.noSellableAt != nil {
+            completeArtists.remove(squash(a))
+            note("🧠 \(a): got a \(r) song they can spare — their quests are back on")
+        }
     }
 
     func goBackPublic(_ v: QuestView, _ win: SCWindow) async { await goBack(v, win) }
@@ -3725,7 +6237,9 @@ extension Engine {
             let hits = await Task.detached(priority: .userInitiated) { (try? recognizeText(in: img, fast: true)) ?? [] }.value
             if hits.contains(where: { $0.low.contains("unlock now") || $0.low.contains("are you sure") || $0.low.contains("no songs") }) { break }
             guard let f = hits.first(where: { $0.low == "filters" }) else { break }
+            var bannerLeft: Int?
             if let h = hits.first(where: { $0.low.contains("more song") && $0.low.contains("unlock") }), let left = firstNumber(h.text) {
+                bannerLeft = left
                 questAdded = max(0, need - left)
                 if left == 0 { break }
             }
@@ -3739,6 +6253,28 @@ extension Engine {
             let catsCopy = self.cats
             let found = await Task.detached(priority: .userInitiated) { addableRows(listHits, cats: catsCopy, image: img) }.value
             let rows = found.filter { usable($0) }
+            // Autoclick: tap several songs in one burst. Every one was just read and checked (rarity, never-sell,
+            // shiny chip, remembered shinies). They're tapped top to bottom: an added song moves up above Filters,
+            // which only shifts the rows above it, so the rows still to tap stay where they were read.
+            // Never more than both the game's own count and need − taps (taps ≥ songs really added), so a burst can't overshoot.
+            let left = min(bannerLeft ?? Int.max, need - taps)
+            if autoAddSongs, rows.count >= 2, left >= 2 {
+                let rank = ["common": 0, "uncommon": 1, "rare": 2]
+                let pick = rows.sorted { a, b in
+                    let ra = rank[a.rarity.lowercased()] ?? 3, rb = rank[b.rarity.lowercased()] ?? 3
+                    return ra != rb ? ra < rb : a.tapY > b.tapY
+                }.prefix(min(left, 6)).sorted { $0.tapY > $1.tapY }
+                for (i, r) in pick.enumerated() {
+                    if i > 0 { try? await Task.sleep(for: .milliseconds(clickSpeed.burstGap)) }
+                    guard running else { break }
+                    await tapAt(0.885, r.tapY, in: win)
+                    taps += 1
+                    questStatus = "Adding songs \(min(taps, need))/\(need) (autoclick)"
+                }
+                lastTapRow = -1; lastY = -1
+                try? await Task.sleep(for: .milliseconds(max(120, clickSpeed.burstGap)))
+                continue
+            }
             guard let row = cheapestFirst(rows) else { break }
             // Same spot as the last tap and the list hasn't changed yet: give it a moment.
             if abs(row.tapY - lastTapRow) < 0.004, abs(f.box.midY - lastY) < 0.002, taps > start {
@@ -3762,31 +6298,126 @@ extension Engine {
     }
 
     /// Give the game time to finish its animation before the next read (so we never tap a stale position).
-    func settle() async { try? await Task.sleep(for: .milliseconds(90)) }
+    func settle() async { try? await Task.sleep(for: .milliseconds(speed.settleMs)) }
 
     func tapAt(_ x: CGFloat, _ y: CGFloat, in win: SCWindow) async {
         await press(TextHit(text: "", box: CGRect(x: x, y: y, width: 0, height: 0)), in: win)
     }
 
     /// Scroll the game window. Direction self-corrects if the system flips it.
-    func scroll(_ win: SCWindow, down: Bool) async {
+    func scroll(_ win: SCWindow, down: Bool, ticks: Int = 4) async {
         lastScrollAt = Date(); lastTapAt = Date(); tapKey = lastQuickKey
+        // Scroll-wheel events go to whatever window is under the pointer, so the game has to be in front
+        // (a tap already brings it forward; a scroll used to land on this app's window instead).
         let f = win.frame
         let p = CGPoint(x: f.midX, y: f.minY + f.height * 0.55)
-        CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
         let step = Int32(45 * (down ? scrollSign : -scrollSign))
-        for _ in 0..<4 {
+        // iPhone Mirroring ignores scrolls and swipes sent in the background (only taps work), so these always use
+        // the real mouse — after waiting for a pause in your own use when "Share the mouse" is on.
+        await borrowInput(win)
+        guard running || !shareMouse else { return }
+        await bringGameForward(win, force: true)
+        lastSyntheticAt = Date()
+        CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
+        for _ in 0..<ticks {
+            lastSyntheticAt = Date()
             CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: step, wheel2: 0, wheel3: 0)?.post(tap: .cghidEventTap)
             try? await Task.sleep(for: .milliseconds(16))
         }
+        giveBack()
+    }
+
+    /// The game's process when input should go to it directly (background clicks on and working).
+    func bgPid(_ win: SCWindow) -> pid_t? {
+        backgroundClicks && !bgFailed && BackgroundInput.available ? win.owningApplication?.processID : nil
+    }
+    func bgTarget(_ win: SCWindow) -> BackgroundInput.Target? {
+        guard let pid = bgPid(win) else { return nil }
+        return .init(pid: pid, window: win.windowID, origin: win.frame.origin)
+    }
+    /// For the split second the game is active it receives the keyboard: hold off while you're typing.
+    func waitForTypingPause() async {
+        while running && CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown) < 0.5 {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+    }
+
+    /// Before the bot uses the real mouse/keyboard: wait until you pause (0.8 s without moving, clicking or typing),
+    /// and remember where your pointer was and which app you were in. `giveBack()` returns both.
+    func borrowInput(_ win: SCWindow) async {
+        guard shareMouse else { return }
+        giveBackTask?.cancel(); giveBackTask = nil
+        while running && userIdleSeconds() < 0.8 {
+            if waitingForYouSince == nil {
+                waitingForYouSince = Date()
+                waitingForYou = true
+            }
+            try? await Task.sleep(for: .milliseconds(120))
+        }
+        waitingForYouSince = nil
+        if waitingForYou { waitingForYou = false }
+        guard running, borrowed == nil else { return }
+        let gamePid = win.owningApplication?.processID
+        let front = NSWorkspace.shared.frontmostApplication
+        borrowed = (CGEvent(source: nil)?.location ?? .zero, front?.processIdentifier == gamePid ? nil : front)
+    }
+
+    /// After the bot's input: the pointer goes straight back; your app comes back to the front once the bot has
+    /// paused for a moment (or at once if you start using the Mac), so a burst of taps doesn't flicker.
+    func giveBack() {
+        guard shareMouse, let b = borrowed else { return }
+        CGWarpMouseCursorPosition(b.point)
+        CGAssociateMouseAndMouseCursorPosition(1)
+        giveBackTask?.cancel()
+        giveBackTask = Task { @MainActor [weak self] in
+            for _ in 0..<8 {
+                if Task.isCancelled { return }
+                if userIdleSeconds() < 0.2 { break }        // you're back: hand over now
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            guard !Task.isCancelled, let self, let b = self.borrowed else { return }
+            self.borrowed = nil
+            if let app = b.app, !app.isTerminated, !app.isActive { app.activate() }
+        }
+    }
+
+    /// Makes the game the frontmost app (and waits a moment) when it isn't already.
+    func bringGameForward(_ win: SCWindow, force: Bool = false) async {
+        guard force || bgPid(win) == nil else { return }     // background mode: leave your front app alone
+        guard let pid = win.owningApplication?.processID,
+              let app = NSRunningApplication(processIdentifier: pid), !app.isActive else { return }
+        app.activate()
+        try? await Task.sleep(for: .milliseconds(200))
+    }
+
+    /// A finger-style drag on the game (used when the scroll wheel doesn't move a list).
+    func dragScroll(_ win: SCWindow, down: Bool) async {
+        lastScrollAt = Date(); lastTapAt = Date(); tapKey = lastQuickKey
+        await bringGameForward(win)
+        // The finger goes down at 22% from the bottom: check that spot like a tap first.
+        guard let (img, hits) = lastFrame else { return }
+        let start = TextHit(text: "", box: CGRect(x: 0.5, y: down ? 0.22 : 0.68, width: 0, height: 0))
+        if let why = SpendGuard.blockReason(tap: start, hits: hits, image: img, allowCoins: mode == .drops) { spendBlocked(why, hit: start); return }
+        let f = win.frame
+        let top = CGPoint(x: f.midX, y: f.minY + f.height * 0.32), bottom = CGPoint(x: f.midX, y: f.minY + f.height * 0.78)
+        await borrowInput(win); guard running || !shareMouse else { return }
+        await bringGameForward(win, force: true)
+        if down { drag(from: bottom, to: top) } else { drag(from: top, to: bottom) }
+        giveBack()
     }
 
     /// Did the content move after a scroll? (Used to notice the end of a list.)
     private func checkScroll(before: (hits: [TextHit], down: Bool), after: [TextHit]) -> Bool {
-        var deltas: [CGFloat] = []
-        for a in after where a.text.count >= 4 {
-            if let b = before.hits.first(where: { $0.text == a.text }) { deltas.append(a.box.midY - b.box.midY) }
+        // Only lines that appear exactly once on both screens: a list full of identical "Trade with 9 people"
+        // rows otherwise matches a row to a different row at the same height and looks like it didn't move.
+        func once(_ hs: [TextHit]) -> [String: TextHit] {
+            var c: [String: Int] = [:], m: [String: TextHit] = [:]
+            for h in hs where h.text.count >= 4 && h.box.midY < 0.88 && h.box.midY > 0.1 { c[h.text, default: 0] += 1; m[h.text] = h }
+            return m.filter { c[$0.key] == 1 }
         }
+        let b0 = once(before.hits), a0 = once(after)
+        var deltas: [CGFloat] = []
+        for (t, a) in a0 { if let b = b0[t] { deltas.append(a.box.midY - b.box.midY) } }
         guard !deltas.isEmpty else { return true }
         let d = deltas.sorted()[deltas.count / 2]
         if abs(d) < 0.01 { return false }
@@ -3809,6 +6440,7 @@ struct SellJob {
     var scrolls = 0
     var started = Date()
     var soldCoins = 0
+    var allowRare = false     // second pass: plain Rares (only when switched on in Settings)
 }
 
 extension Engine {
@@ -3861,10 +6493,10 @@ extension Engine {
                 job.stage = .selecting; save()
                 await press(sellBtn, in: win); await settle(); return true
             }
-            let order = ["Common", "Uncommon"]
+            let order = job.allowRare ? ["Rare"] : ["Common", "Uncommon"]
             let rows = hits.filter { $0.box.midY > sellBtn.box.maxY + 0.02 && $0.box.midY < 0.85 && $0.text.count <= 14 }
                 .compactMap { chip -> (TextHit, String)? in match(chip.text, in: cats.rarities).map { (chip, $0) } }
-                .filter { pair in sellable(pair.0, pair.1, hits: hits, img: img, order: order) }
+                .filter { pair in sellable(pair.0, pair.1, hits: hits, img: img, order: order, artist: job.artist) }
                 .filter { r in !pickedRows.contains(Int(r.0.box.midY * 200)) }
                 .sorted { (order.firstIndex(of: $0.1)!, -$0.0.box.midY) < (order.firstIndex(of: $1.1)!, -$1.0.box.midY) }
             if let (chip, rarity) = rows.first {
@@ -3880,8 +6512,16 @@ extension Engine {
                 await scroll(win, down: true); await settle(); return true
             }
             if job.selected > 0 { job.want = job.selected; save(); return true }   // sell what we could tick
-            note("⚠︎ No Common/Uncommon songs of \(job.artist) to sell — skipping their quests")
-            completeArtists.insert(squash(job.artist))
+            if sellRaresFromCollection && !job.allowRare {
+                // No Common/Uncommon to spare: look again from the top for plain (never shiny) Rares.
+                job.allowRare = true; job.scrolls = 0; save(); pickedRows.removeAll()
+                note("No Common/Uncommon songs of \(job.artist) to spare — looking for plain Rares (Settings → Quests)")
+                for _ in 0..<4 { await scroll(win, down: false, ticks: 8) }
+                await settle(); return true
+            }
+            note("⚠︎ No \(job.allowRare ? "Common/Uncommon/Rare" : "Common/Uncommon") songs of \(job.artist) to sell — skipping their quests until one arrives")
+            completeArtists.insert(squash(job.artist)); ArtistBook.shared.noSellable(job.artist)
+            QuestLog.add(["event": "no-sellable", "artist": job.artist])
             job.stage = .backOut; save()
             let p = backArrowPoint(hits); await tapAt(p.x, p.y, in: win); await settle(); return true
         }
@@ -3917,7 +6557,12 @@ extension Engine {
             if job.stage == .backOut {
                 if job.soldCoins > 0 || job.selected > 0 {
                     note("✓ Sold \(job.selected) of \(job.artist)'s songs — claiming their quest again")
-                    completeArtists.remove(squash(job.artist))
+                    completeArtists.remove(squash(job.artist)); fullCatalog.insert(squash(job.artist))
+                    ArtistBook.shared.madeRoom(job.artist, job.selected)
+                    QuestLog.add(["event": "made-room", "artist": job.artist, "sold": job.selected, "coins": job.soldCoins])
+                    note(sellFullCatalogRewards
+                         ? "🧠 Remembered: \(job.artist) is \(job.selected) song\(job.selected == 1 ? "" : "s") from a full catalog — their plain Common/Uncommon/Rare quest rewards will be sold from now on"
+                         : "🧠 Remembered: \(job.artist) is \(job.selected) song\(job.selected == 1 ? "" : "s") from a full catalog")
                     if let k = job.questKey { claimTried[k] = nil; triedAt[k] = nil }
                     lastClaimScan = .distantPast
                 }
@@ -4025,12 +6670,13 @@ struct RewardThumb: View {
                 }
             }
             Text(shot.title).font(.system(size: 13, weight: .bold, design: .rounded)).foregroundStyle(Theme.ink).lineLimit(1)
+            // Rarity and time on their own lines, so narrow tiles never break words ("Com-mon", "1:24 P M").
             HStack(spacing: 5) {
                 Circle().fill(color).frame(width: 7, height: 7)
-                Text(shot.rarity).font(.caption).foregroundStyle(Theme.muted)
-                Spacer(minLength: 0)
-                Text(shot.date.formatted(date: .omitted, time: .shortened)).font(.caption).foregroundStyle(Theme.muted)
+                Text(shot.rarity).font(.caption).foregroundStyle(Theme.muted).lineLimit(1).minimumScaleFactor(0.75)
             }
+            Text(shot.date.formatted(date: .omitted, time: .shortened)).font(.caption2.monospacedDigit())
+                .foregroundStyle(Theme.muted.opacity(0.8)).lineLimit(1).fixedSize()
         }
         .frame(width: size, alignment: .leading)
         .onHover { hover = $0 }
@@ -4042,12 +6688,22 @@ struct RewardThumb: View {
 
 /// Soft green and purple glows behind the glass panels, like Soundmap's quest cards.
 struct AppBackground: View {
+    /// Falling snow (during the snow theme); off on the Settings page.
+    var snow = true
+    @ObservedObject var np = NowPlayingWatcher.shared
+    @AppStorage("snowTheme") private var snowTheme = true
     var body: some View {
         ZStack {
             Theme.base
             RadialGradient(colors: [Theme.accent.opacity(0.16), .clear], center: .topLeading, startRadius: 20, endRadius: 520)
             RadialGradient(colors: [Color(red: 0.55, green: 0.32, blue: 0.95).opacity(0.14), .clear], center: .bottomTrailing, startRadius: 20, endRadius: 560)
+            // Settings → Advanced → Now playing background (off unless switched on).
+            if np.enabled && !np.colors.isEmpty {
+                NowPlayingBackdrop(colors: np.colors).transition(.opacity)
+            }
+            if snow && SnowTheme.on(snowTheme) { Snowfall() }
         }
+        .animation(.easeInOut(duration: 1.2), value: np.colors.isEmpty)
         .ignoresSafeArea()
     }
 }
@@ -4060,6 +6716,7 @@ struct PillButtonStyle: ButtonStyle {
         configuration.label
             .font(.system(size: 15, weight: .bold, design: .rounded))
             .foregroundStyle(ink)
+            .lineLimit(1).fixedSize()      // never squeezed into a tall pill or "St / op" when the window is narrow
             .padding(.horizontal, 22).padding(.vertical, 10)
             .background(Capsule().fill(fill.opacity(configuration.isPressed ? 0.8 : 1)))
             .scaleEffect(configuration.isPressed ? 0.97 : 1)
@@ -4109,6 +6766,145 @@ struct ChipToggleStyle: ToggleStyle {
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(configuration.isOn ? .isSelected : [])
+    }
+}
+
+/// Settings → Advanced → Self-check: re-read the saved screenshots with this build and show what changed.
+struct SelfCheckView: View {
+    @ObservedObject var e: Engine
+    @State private var running = false
+    @State private var done = 0
+    @State private var total = 0
+    @State private var results: [SelfCheck.Result] = []
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Re-reads the saved game screenshots (\(SelfCheck.keep) at most, collected from debug/) with this version and compares each with the last accepted reading — so a change that breaks screen reading shows up here, not in a live run. It also runs after every build.")
+                .font(.caption).subtle()
+            HStack {
+                Button(running ? "Checking \(done) of \(total)…" : "Run self-check") { run() }.disabled(running)
+                if running { ProgressView(value: Double(done), total: Double(max(1, total))).frame(width: 140) }
+                Spacer()
+                let changed = results.filter(\.changed)
+                if !results.isEmpty {
+                    Text(changed.isEmpty ? "✓ \(results.count) screenshots read the same" : "\(changed.count) of \(results.count) read differently")
+                        .font(.callout.weight(.semibold)).foregroundStyle(changed.isEmpty ? Theme.accent : .orange)
+                }
+                if !changed.isEmpty { Button("Accept as correct") { SelfCheck.accept(results); results = results.map { SelfCheck.Result(file: $0.file, now: $0.now, before: $0.now) } } }
+                Button { NSWorkspace.shared.open(SelfCheck.folder) } label: { Image(systemName: "folder") }.buttonStyle(.borderless).help("Show the screenshots")
+            }
+            ForEach(results.filter(\.changed)) { r in
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(r.file).font(.caption.weight(.bold))
+                    Text("Before: " + (r.before ?? "").replacingOccurrences(of: "\n", with: " · ")).font(.caption2).foregroundStyle(Theme.muted)
+                    Text("Now: " + r.now.replacingOccurrences(of: "\n", with: " · ")).font(.caption2).foregroundStyle(.orange)
+                }
+                .padding(8).background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.08)))
+            }
+        }
+    }
+    private func run() {
+        running = true; done = 0; total = 0
+        let cats = e.cats, ol = e.openLabel, cl = e.collectLabel
+        Task.detached(priority: .userInitiated) {
+            let r = SelfCheck.run(cats: cats, openLabel: ol, collectLabel: cl) { d, t in
+                DispatchQueue.main.async { done = d; total = t }
+            }
+            // First time (nothing accepted yet): these readings become the baseline.
+            if !r.contains(where: \.changed) { SelfCheck.accept(r) }
+            await MainActor.run { results = r; running = false }
+        }
+    }
+}
+
+/// Settings → Advanced → Snow theme (shown only until it ends).
+struct SnowThemeSettings: View {
+    @AppStorage("snowTheme") private var snowTheme = true
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle("Snow on the cards, Christmas lights and falling snow", isOn: $snowTheme)
+            Text("Switches itself off on January 1, 2027. Snow stops falling and the lights stop twinkling when Reduce Motion is on.")
+                .font(.caption).subtle()
+        }
+    }
+}
+
+/// Settings → Advanced → Now playing background.
+struct NowPlayingSettings: View {
+    @ObservedObject var np = NowPlayingWatcher.shared
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("Colour the background from the song you're playing", isOn: $np.enabled)
+            Picker("Source", selection: $np.source) {
+                ForEach(MusicSource.allCases) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .disabled(!np.enabled)
+            if np.enabled {
+                HStack(spacing: 8) {
+                    ForEach(Array(np.colors.enumerated()), id: \.offset) { _, c in
+                        Circle().fill(c).frame(width: 14, height: 14).overlay(Circle().strokeBorder(.white.opacity(0.2)))
+                    }
+                    Text(np.status).font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
+                }
+            }
+            Text("Picks colours from the cover art and lets them drift, blurred, behind the app. A paused song keeps its colours while it's still loaded in the player. Now Playing uses whatever macOS reports, then Music or Spotify. Music and Spotify are only checked while they're open, and the first time macOS asks to let this app control them. For Spotify, the cover is loaded from Spotify's image server. When a player doesn't share its cover (streamed Apple Music songs), the song title and artist are looked up in Apple's iTunes search to find it. Nothing else is sent anywhere.")
+                .font(.caption).subtle()
+        }
+    }
+}
+
+/// Settings → Alerts → Phone alerts.
+struct PhoneAlertSettings: View {
+    @ObservedObject var e: Engine
+    @State private var test: String?
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("Also send alerts to my phone", isOn: $e.phoneOn)
+            HStack {
+                TextField("ntfy topic (a long, private name you make up)", text: $e.phoneTopic).textFieldStyle(.roundedBorder)
+                Button("Send test") {
+                    test = "Sending…"
+                    PhoneAlert.send(e.phoneTopic, "Soundmap Stat Tools", "Phone alerts are working ✓") { ok in
+                        test = ok ? "Sent ✓ — check your phone" : "Couldn't send. Check the topic and your connection."
+                    }
+                }
+                .disabled(PhoneAlert.url(e.phoneTopic) == nil)
+            }
+            .disabled(!e.phoneOn)
+            if let t = test { Text(t).font(.caption).foregroundStyle(Theme.muted) }
+            Text("Install the free **ntfy** app on your phone and subscribe to the same topic. The alerts you switch on above (Epics, shinies, the bot stopping, being stuck…) are sent there too. Anyone who knows the topic name can read them, so make it hard to guess; nothing is sent while this is off.")
+                .font(.caption).subtle()
+        }
+    }
+}
+
+/// Settings → Advanced → Backups.
+struct BackupSettings: View {
+    @State private var status: String?
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Button("Back up now") { run(nil) }
+                Button("Export backup…") {
+                    let p = NSSavePanel(); p.allowedContentTypes = [.zip]
+                    p.nameFieldStringValue = "Soundmap Stat Tools backup \(DayStats.key(Date())).zip"
+                    if p.runModal() == .OK, let u = p.url { run(u) }
+                }
+                Button { try? FileManager.default.createDirectory(at: Backup.folder, withIntermediateDirectories: true); NSWorkspace.shared.open(Backup.folder) } label: { Image(systemName: "folder") }
+                    .buttonStyle(.borderless).help("Show backups in Finder")
+                Spacer()
+                if let s = status { Text(s).font(.caption).foregroundStyle(Theme.muted) }
+            }
+            Text("Zips your stats, showcase, XP, artist memory, event prizes and settings (not the debug screenshots). A backup is also made automatically the first time a new version opens; the newest 5 are kept.")
+                .font(.caption).subtle()
+        }
+    }
+    private func run(_ dest: URL?) {
+        status = "Backing up…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let u = Backup.make(to: dest)
+            DispatchQueue.main.async { status = u.map { "Saved \($0.lastPathComponent)" } ?? "Backup failed" }
+        }
     }
 }
 
@@ -4169,6 +6965,1286 @@ struct ShortcutRow: View {
 }
 
 /// Every quest reward picture, newest first, with delete.
+// MARK: - Stats page
+
+/// A light tap on a Force Touch trackpad (a mouse feels nothing). At most one every 70 ms, so sweeping across
+/// the page doesn't buzz.
+enum Haptic {
+    static var last = Date.distantPast
+    static func tap() {
+        guard Date().timeIntervalSince(last) > 0.07 else { return }
+        last = Date()
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+    }
+}
+
+/// Hover on a stats card: a slight lift, an edge in the card's colour and a trackpad tap.
+struct HoverCard: ViewModifier {
+    var color: Color
+    var radius: CGFloat = 18
+    var lift: CGFloat = 1.02
+    @State private var hover = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        content
+            .background(shape.fill(Theme.panel.opacity(hover ? 1 : 0.85)))
+            .overlay(shape.strokeBorder(hover ? color.opacity(0.5) : Theme.hairline, lineWidth: 1))
+            .shadow(color: color.opacity(hover ? 0.18 : 0), radius: 18, y: 6)
+            .scaleEffect(hover && !reduceMotion ? lift : 1)
+            .onHover { h in
+                if h { Haptic.tap() }
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.72)) { hover = h }
+            }
+    }
+}
+extension View {
+    func hoverCard(_ color: Color, radius: CGFloat = 18, lift: CGFloat = 1.02) -> some View {
+        modifier(HoverCard(color: color, radius: radius, lift: lift))
+    }
+}
+
+/// A gold Soundmap coin: a shaded gold disc with a raised rim and a stamped music note.
+struct CoinView: View {
+    var size: CGFloat = 20
+    var body: some View {
+        ZStack {
+            Circle().fill(LinearGradient(colors: [Color(hex: "#FFE27A"), Color(hex: "#F4B526"), Color(hex: "#C98419")],
+                                         startPoint: .topLeading, endPoint: .bottomTrailing))
+            Circle().strokeBorder(Color(hex: "#A8650E"), lineWidth: max(1, size * 0.06))
+            Circle().strokeBorder(Color(hex: "#FFF1B0").opacity(0.85), lineWidth: max(0.8, size * 0.05)).padding(size * 0.14)
+            Image(systemName: "music.note").font(.system(size: size * 0.4, weight: .heavy)).foregroundStyle(Color(hex: "#B06F10"))
+            Ellipse().fill(.white.opacity(0.4)).frame(width: size * 0.32, height: size * 0.14)
+                .rotationEffect(.degrees(-35)).offset(x: -size * 0.17, y: -size * 0.24)
+        }
+        .frame(width: size, height: size)
+        .shadow(color: .black.opacity(0.35), radius: size * 0.06, y: size * 0.04)
+        .accessibilityHidden(true)
+    }
+}
+
+/// A number that counts up to its value when it appears or changes.
+struct CountingNumber: View, Animatable {
+    var value: Double
+    var font: Font
+    var color: Color = Theme.ink
+    var animatableData: Double { get { value } set { value = newValue } }
+    var body: some View {
+        Text(Int(value.rounded()).formatted()).font(font).foregroundStyle(color).monospacedDigit()
+            .lineLimit(1).minimumScaleFactor(0.5)
+    }
+}
+
+/// One activity ring: a round-capped arc that fills with a spring.
+struct StatRing: View {
+    var progress: Double
+    var color: Color
+    var width: CGFloat
+    var body: some View {
+        ZStack {
+            Circle().stroke(color.opacity(0.16), lineWidth: width)
+            Circle().trim(from: 0, to: max(0.001, min(progress, 1)))
+                .stroke(AngularGradient(colors: [color.opacity(0.75), color], center: .center),
+                        style: StrokeStyle(lineWidth: width, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+                .shadow(color: color.opacity(0.55), radius: 6)
+        }
+    }
+}
+
+struct StatsPage: View {
+    @ObservedObject var e: Engine
+    @State private var shown = false
+    @State private var filter = "All"
+    @State private var focused: ShowcaseItem?
+    @State private var hoverDay: Date?
+    @State private var hoverRarity: String?
+    @Namespace private var zoom
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var spring: Animation? { reduceMotion ? nil : .spring(response: 0.9, dampingFraction: 0.82) }
+    private func today(_ i: Int) -> Int { e.days[DayStats.key(Date())]?.value(i) ?? 0 }
+    private func bestDay(_ i: Int) -> Int { max(1, e.days.values.map { $0.value(i) }.max() ?? 1) }
+    private var hoursRun: Double { e.runs.reduce(0) { $0 + $1.duration } / 3600 }
+    private var bestPace: Int { e.runs.filter { $0.duration > 600 }.map(\.perHour).max() ?? 0 }
+    private var since: String {
+        e.lifeSince > 0 ? "since " + Date(timeIntervalSince1970: e.lifeSince).formatted(date: .abbreviated, time: .omitted) : "so far"
+    }
+    private var filters: [String] {
+        let order = e.cats.rarities.map(\.name)
+        let rarities = Array(Set(e.showcase.map(\.rarity))).sorted { a, b in (order.firstIndex(of: a) ?? 99) > (order.firstIndex(of: b) ?? 99) }
+        return ["All"] + rarities + (e.showcase.contains(where: \.shiny) ? ["Shiny"] : [])
+    }
+    private var items: [ShowcaseItem] {
+        filter == "All" ? e.showcase : filter == "Shiny" ? e.showcase.filter(\.shiny) : e.showcase.filter { $0.rarity == filter }
+    }
+
+    var body: some View {
+        ZStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 26) {
+                    hero
+                    tiles
+                    recap
+                    HStack(alignment: .top, spacing: 18) { chart; rarityMix.frame(width: 300) }
+                    PullTimeline(e: e)
+                    events
+                    showcase
+                }
+                .padding(28)
+            }
+            .scrollDisabled(focused != nil)
+            if let f = focused { detail(f) }
+        }
+        .onAppear { withAnimation(spring) { shown = true } }
+        .onDisappear { shown = false; focused = nil }
+    }
+
+    // A huge count-up number on the left; today's activity as rings on the right (like a fitness app's day).
+    private var hero: some View {
+        HStack(alignment: .center, spacing: 28) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Quests finished").font(Theme.heading).foregroundStyle(Theme.muted)
+                CountingNumber(value: shown ? Double(e.lifeQuests) : 0, font: .system(size: 76, weight: .heavy, design: .rounded))
+                Text("\(e.lifeMerged.formatted()) songs merged \(since)").font(.title3.weight(.semibold)).foregroundStyle(Theme.muted)
+            }
+            Spacer(minLength: 10)
+            let rings: [(String, Int, Int, Color)] = [
+                ("Quests", today(0), bestDay(0), Theme.accent),
+                ("Merged", today(1), bestDay(1), Color(red: 0.62, green: 0.42, blue: 1)),
+                ("Trades", today(2), bestDay(2), Color(red: 1, green: 0.62, blue: 0.25))]
+            HStack(spacing: 20) {
+                ZStack {
+                    ForEach(Array(rings.enumerated()), id: \.offset) { i, r in
+                        StatRing(progress: shown ? Double(r.1) / Double(r.2) : 0, color: r.3, width: 13)
+                            .frame(width: 150 - CGFloat(i) * 34, height: 150 - CGFloat(i) * 34)
+                            .animation(reduceMotion ? nil : .spring(response: 1.2, dampingFraction: 0.8).delay(0.15 * Double(i)), value: shown)
+                    }
+                }
+                .frame(width: 150, height: 150)
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Today vs. your best day").font(.caption.weight(.semibold)).foregroundStyle(Theme.muted)
+                    ForEach(rings, id: \.0) { r in
+                        HStack(spacing: 8) {
+                            Circle().fill(r.3).frame(width: 9, height: 9)
+                            Text(r.0).foregroundStyle(Theme.muted)
+                            Spacer(minLength: 8)
+                            Text("\(r.1)").font(Theme.figure).foregroundStyle(Theme.ink).monospacedDigit()
+                            Text("/ \(r.2)").font(.caption).foregroundStyle(Theme.muted).monospacedDigit()
+                        }
+                    }
+                }
+                .frame(width: 190)
+            }
+        }
+        .padding(24)
+        .hoverCard(Theme.accent, radius: 26, lift: 1.006)
+    }
+
+    private var tiles: some View {
+        // Apple Health style: a small symbol and name in the tile's colour, then the number.
+        let list: [(String, Double, String, Color, String)] = [
+            ("Trades", Double(e.lifeTrades), "arrow.left.arrow.right", .orange, "trades done"),
+            ("Offers", Double(e.lifeOffers), "tag.fill", .blue, "offers posted"),
+            ("Coins", Double(e.lifeSoldCoins), "coin", .yellow, "from \(e.lifeSold.formatted()) sales"),
+            ("Shinies", Double(e.shinySongs.count), "sparkles", .pink, "protected from selling"),
+            ("Hours", hoursRun, "clock.fill", .teal, "over \(e.runs.count) runs"),
+            ("Best pace", Double(bestPace), "bolt.fill", Theme.accent, "quests an hour")]
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 14)], spacing: 14) {
+            ForEach(Array(list.enumerated()), id: \.offset) { i, t in
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        if t.2 == "coin" { CoinView(size: 16) }
+                        else { Image(systemName: t.2).font(.system(size: 13, weight: .semibold)).symbolRenderingMode(.hierarchical) }
+                        Text(t.0).font(.subheadline.weight(.semibold))
+                    }
+                    .foregroundStyle(t.3)
+                    CountingNumber(value: shown ? t.1 : 0, font: .system(size: 30, weight: .bold, design: .rounded))
+                    Text(t.4).font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .hoverCard(t.3)
+                .opacity(shown ? 1 : 0)
+                .offset(y: shown || reduceMotion ? 0 : 18)
+                .animation(reduceMotion ? nil : .spring(response: 0.7, dampingFraction: 0.8).delay(0.2 + 0.06 * Double(i)), value: shown)
+            }
+        }
+    }
+
+    private var chart: some View {
+        let cal = Calendar.current
+        let daysBack: [(Date, Int)] = (0..<14).reversed().map { n in
+            let d = cal.date(byAdding: .day, value: -n, to: Date())!
+            return (d, e.days[DayStats.key(d)]?.value(0) ?? 0)
+        }
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("Quests, last 14 days").font(Theme.heading).foregroundStyle(Theme.ink)
+            Chart {
+                ForEach(daysBack, id: \.0) { d in
+                    let on = hoverDay.map { cal.isDate($0, inSameDayAs: d.0) } ?? true
+                    BarMark(x: .value("Day", d.0, unit: .day), y: .value("Quests", shown ? d.1 : 0))
+                        .foregroundStyle(LinearGradient(colors: [Theme.accent.opacity(0.55), Theme.accent], startPoint: .bottom, endPoint: .top))
+                        .opacity(on ? 1 : 0.35)
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+                if let h = hoverDay, let d = daysBack.first(where: { cal.isDate($0.0, inSameDayAs: h) }) {
+                    RuleMark(x: .value("Day", d.0, unit: .day))
+                        .foregroundStyle(.white.opacity(0.12))
+                        .annotation(position: .top, overflowResolution: .init(x: .fit(to: .chart), y: .fit(to: .chart))) {
+                            VStack(spacing: 1) {
+                                Text("\(d.1)").font(Theme.figure).foregroundStyle(Theme.ink)
+                                Text(d.0.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated))).font(.caption2).foregroundStyle(Theme.muted)
+                            }
+                            .padding(.horizontal, 9).padding(.vertical, 5)
+                            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Theme.base.opacity(0.92)))
+                        }
+                }
+            }
+            .chartXSelection(value: $hoverDay)
+            .onChange(of: hoverDay.map { cal.startOfDay(for: $0) }) { _, d in if d != nil { Haptic.tap() } }
+            .chartXAxis { AxisMarks(values: .stride(by: .day, count: 4)) { _ in AxisValueLabel(format: .dateTime.day().month(.abbreviated)) } }
+            .chartYAxis { AxisMarks(position: .leading) { _ in AxisGridLine().foregroundStyle(Theme.hairline); AxisValueLabel() } }
+            .frame(height: 190)
+            .animation(reduceMotion ? nil : .spring(response: 1, dampingFraction: 0.85).delay(0.3), value: shown)
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity)
+        .hoverCard(Theme.accent, radius: 22, lift: 1.01)
+    }
+
+    private var rarityMix: some View {
+        let counts = e.rarityCounts.filter { $0.value > 0 && $0.key != "Unknown" }.sorted { $0.value > $1.value }
+        let total = max(1, counts.reduce(0) { $0 + $1.value })
+        return VStack(alignment: .leading, spacing: 14) {
+            Text("Rarity mix").font(Theme.heading).foregroundStyle(Theme.ink)
+            Text("\(total.formatted()) readable songs pulled or received").font(.caption).foregroundStyle(Theme.muted)
+            GeometryReader { geo in
+                HStack(spacing: 3) {
+                    ForEach(counts, id: \.key) { c in
+                        Capsule().fill(e.color(rarity: c.key))
+                            .frame(width: max(4, (geo.size.width - CGFloat(counts.count) * 3) * CGFloat(c.value) / CGFloat(total) * (shown ? 1 : 0.02)))
+                    }
+                }
+                .animation(reduceMotion ? nil : .spring(response: 1.1, dampingFraction: 0.8).delay(0.35), value: shown)
+            }
+            .frame(height: 16)
+            VStack(alignment: .leading, spacing: 7) {
+                ForEach(counts.prefix(6), id: \.key) { c in
+                    HStack(spacing: 8) {
+                        Circle().fill(e.color(rarity: c.key)).frame(width: 8, height: 8)
+                        Text(c.key).foregroundStyle(Theme.ink)
+                        Spacer()
+                        Text("\(c.value.formatted())").foregroundStyle(Theme.muted).monospacedDigit()
+                        Text(String(format: "%.1f%%", Double(c.value) / Double(total) * 100)).font(.caption).foregroundStyle(Theme.muted)
+                            .monospacedDigit().frame(width: 46, alignment: .trailing)
+                    }
+                    .font(.callout)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(e.color(rarity: c.key).opacity(hoverRarity == c.key ? 0.16 : 0)))
+                    .padding(.horizontal, -8)
+                    .onHover { h in
+                        if h { Haptic.tap() }
+                        withAnimation(.easeOut(duration: 0.15)) { hoverRarity = h ? c.key : (hoverRarity == c.key ? nil : hoverRarity) }
+                    }
+                }
+            }
+        }
+        .padding(20)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .hoverCard(.purple, radius: 22, lift: 1.01)
+    }
+
+    // The last 7 days as a card you can save and share.
+    private var recap: some View {
+        let r = WeekRecap.make(e)
+        return VStack(alignment: .trailing, spacing: 8) {
+            WeekRecapCard(r: r)
+            Button { WeekRecapCard.save(r) } label: { Label("Save as image…", systemImage: "square.and.arrow.down") }
+                .buttonStyle(.borderless).foregroundStyle(Theme.muted)
+        }
+    }
+
+    // Seasonal event prizes (Christmas ornaments and the like): totals by kind, then each prize with its picture.
+    private var events: some View {
+        let byKind = Dictionary(grouping: e.eventRewards, by: \.kind)
+        let order = ["coins", "gems", "tickets", "song", "other"]
+        let totals: [(String, Int, Int)] = order.compactMap { k in
+            guard let list = byKind[k] else { return nil }
+            return (k, list.compactMap(\.amount).reduce(0, +), list.count)
+        }
+        let eventNames = Array(Set(e.eventRewards.map(\.event))).sorted()
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Event rewards").font(Theme.display(28)).foregroundStyle(Theme.ink)
+                    Text(e.eventRewards.isEmpty ? "Prizes from seasonal events, such as Christmas ornaments, are saved here when the bot collects them."
+                         : "\(e.eventRewards.count) prize\(e.eventRewards.count == 1 ? "" : "s") from \(eventNames.joined(separator: ", "))")
+                        .font(.callout).foregroundStyle(Theme.muted)
+                }
+                Spacer()
+                HStack(spacing: 10) {
+                    ForEach(totals, id: \.0) { t in
+                        HStack(spacing: 6) {
+                            EventKindIcon(kind: t.0, size: 15)
+                            Text(t.1 > 0 ? t.1.formatted() : "\(t.2)").font(Theme.figure).foregroundStyle(Theme.ink).monospacedDigit()
+                            Text(t.1 > 0 ? t.0 : (t.2 == 1 ? "prize" : "prizes")).font(.caption).foregroundStyle(Theme.muted)
+                        }
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .background(Capsule().fill(Theme.panel))
+                        .overlay(Capsule().strokeBorder(.white.opacity(0.08)))
+                    }
+                }
+            }
+            if !e.eventRewards.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 16) {
+                        ForEach(Array(e.eventRewards.prefix(60).enumerated()), id: \.element.id) { i, r in
+                            EventRewardCard(reward: r)
+                                .opacity(shown ? 1 : 0)
+                                .offset(y: shown || reduceMotion ? 0 : 14)
+                                .animation(reduceMotion ? nil : .spring(response: 0.7, dampingFraction: 0.82).delay(0.35 + 0.04 * Double(min(i, 10))), value: shown)
+                        }
+                    }
+                    .padding(.vertical, 22).padding(.horizontal, 6)
+                }
+                .padding(.horizontal, -6)
+            }
+        }
+        .padding(20)
+        .hoverCard(Color(red: 0.88, green: 0.27, blue: 0.23), radius: 22, lift: 1.004)
+    }
+
+    // The showpiece: every kept card's picture in a 3D carousel, lit by its own artwork colour.
+    private var showcase: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Showcase").font(Theme.display(28)).foregroundStyle(Theme.ink)
+                    Text(e.showcase.isEmpty ? "Epic and Lyrics cards the bot pulls or receives land here, with their artwork."
+                         : "\(e.showcase.count) kept cards. Click one for a closer look.")
+                        .font(.callout).foregroundStyle(Theme.muted)
+                }
+                Spacer()
+                if !e.showcase.isEmpty {
+                    OptionPills(options: filters, selection: $filter) { $0 }
+                    Button { NSWorkspace.shared.open(Showcase.folder) } label: { Image(systemName: "folder") }
+                        .buttonStyle(.borderless).help("Show the pictures in Finder")
+                }
+            }
+            if e.showcase.isEmpty {
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .strokeBorder(style: StrokeStyle(lineWidth: 1.5, dash: [6, 6])).foregroundStyle(Theme.hairline)
+                    .frame(height: 180)
+                    .overlay(Label("Nothing kept yet", systemImage: "sparkles").font(Theme.heading).foregroundStyle(Theme.muted))
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 22) {
+                        ForEach(items) { item in
+                            ShowcaseCard(item: item, color: e.color(rarity: item.rarity), width: 210)
+                                .matchedGeometryEffect(id: item.id, in: zoom, isSource: focused?.id != item.id)
+                                .opacity(focused?.id == item.id ? 0 : 1)
+                                .onTapGesture { withAnimation(reduceMotion ? nil : .spring(response: 0.5, dampingFraction: 0.82)) { focused = item } }
+                                .scrollTransition(.interactive, axis: .horizontal) { [still = reduceMotion] content, phase in
+                                    content
+                                        .rotation3DEffect(.degrees(still ? 0 : phase.value * -22), axis: (x: 0, y: 1, z: 0), perspective: 0.6)
+                                        .scaleEffect(1 - abs(phase.value) * 0.1)
+                                        .opacity(1 - abs(phase.value) * 0.35)
+                                }
+                        }
+                    }
+                    .padding(.horizontal, 6).padding(.vertical, 26)
+                }
+                .animation(reduceMotion ? nil : .spring(response: 0.5, dampingFraction: 0.85), value: filter)
+            }
+        }
+    }
+
+    private func detail(_ item: ShowcaseItem) -> some View {
+        let close = { withAnimation(reduceMotion ? nil : .spring(response: 0.45, dampingFraction: 0.85)) { focused = nil } }
+        return ZStack {
+            Rectangle().fill(.black.opacity(0.55)).background(.ultraThinMaterial).ignoresSafeArea()
+                .onTapGesture { close() }
+                .transition(.opacity)
+            HStack(alignment: .center, spacing: 30) {
+                ShowcaseCard(item: item, color: e.color(rarity: item.rarity), width: 300, showText: false)
+                    .matchedGeometryEffect(id: item.id, in: zoom)
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 8) {
+                        Text(item.rarity).font(.callout.weight(.bold)).padding(.horizontal, 11).padding(.vertical, 4)
+                            .background(Capsule().fill(e.color(rarity: item.rarity))).foregroundStyle(.black)
+                        if item.shiny { Label("Shiny", systemImage: "sparkles").font(.callout.weight(.bold)).foregroundStyle(.yellow) }
+                    }
+                    Text(item.title).font(Theme.display(34)).foregroundStyle(Theme.ink).lineLimit(3)
+                    Text(item.artist).font(.title2.weight(.semibold)).foregroundStyle(Color(hex: item.tint))
+                    VStack(alignment: .leading, spacing: 4) {
+                        if !item.genre.isEmpty && item.genre != "Unknown" { Text(item.genre) }
+                        Text("\(item.source) · \(item.date.formatted(date: .abbreviated, time: .shortened))")
+                    }
+                    .font(.callout).foregroundStyle(Theme.muted)
+                    HStack(spacing: 10) {
+                        Button("Open card picture") { NSWorkspace.shared.open(item.cardURL) }
+                        Button("Remove", role: .destructive) { close(); e.removeFromShowcase(item) }
+                        Button("Close") { close() }.keyboardShortcut(.cancelAction)
+                    }
+                    .padding(.top, 8)
+                }
+                .frame(width: 320, alignment: .leading)
+                .transition(.opacity.combined(with: .offset(x: 20)))
+            }
+        }
+    }
+}
+
+// MARK: - Weekly recap, pull timeline, artist meters
+
+/// The last 7 days in numbers, for the recap card.
+struct WeekRecap {
+    var from = Date().addingTimeInterval(-6 * 86400), to = Date()
+    var quests = 0, merged = 0, trades = 0, offers = 0, rerolls = 0, sold = 0
+    var xp = 0, drops = 0, coinsSpent = 0, coinsFromSales = 0, prizes = 0, prizeCoins = 0
+    /// The collage: up to 6 of the week's pulls, rarest first — kept cards with their picture, then the rarest other
+    /// pulls as coloured tiles.
+    var collage: [CollageTile] = []
+
+    @MainActor static func make(_ e: Engine) -> WeekRecap {
+        var r = WeekRecap()
+        let cal = Calendar.current
+        for n in 0..<7 {
+            guard let d = cal.date(byAdding: .day, value: -n, to: Date()), let day = e.days[DayStats.key(d)] else { continue }
+            r.quests += day.value(0); r.merged += day.value(1); r.trades += day.value(2)
+            r.offers += day.value(3); r.rerolls += day.value(4); r.sold += day.value(5)
+        }
+        r.from = cal.startOfDay(for: cal.date(byAdding: .day, value: -6, to: Date()) ?? Date())
+        let since = r.from.timeIntervalSince1970
+        let pulls = e.history.filter { $0.t >= since && $0.action != "received" }
+        r.drops = pulls.count
+        r.coinsSpent = pulls.reduce(0) { $0 + $1.cost }
+        r.coinsFromSales = pulls.filter { $0.action == "sold" }.reduce(0) { $0 + ($1.sell ?? 0) }
+        let rank = { (x: String) in e.cats.rarities.firstIndex { $0.name == x } ?? -1 }
+        let hex = { (x: String) in e.cats.rarities.first { $0.name == x }?.color ?? "#8B8FA3" }
+        let kept = e.showcase.filter { $0.date >= r.from }
+            .sorted { (rank($0.rarity) + ($0.shiny ? 3 : 0)) > (rank($1.rarity) + ($1.shiny ? 3 : 0)) }
+        r.collage = kept.prefix(6).map { CollageTile(title: $0.title, artist: $0.artist, rarity: $0.rarity, hex: hex($0.rarity), url: $0.displayURL, shiny: $0.shiny) }
+        if r.collage.count < 6 {
+            let have = Set(r.collage.map { squash($0.title) + "|" + squash($0.artist) })
+            var seen = have
+            let rest = e.history.filter { $0.t >= since }.sorted { rank($0.rarity) > rank($1.rarity) }
+                .filter { seen.insert(squash($0.title) + "|" + squash($0.artist)).inserted }
+            r.collage += rest.prefix(6 - r.collage.count).map { CollageTile(title: $0.title, artist: $0.artist, rarity: $0.rarity, hex: hex($0.rarity), url: nil, shiny: false) }
+        }
+        let prizes = e.eventRewards.filter { $0.date >= r.from }
+        r.prizes = prizes.count
+        r.prizeCoins = prizes.filter { $0.kind == "coins" }.compactMap(\.amount).reduce(0, +)
+        r.xp = XPTracker.shared.gained(days: 7)
+        return r
+    }
+}
+
+/// One piece of the weekly collage.
+struct CollageTile {
+    var title: String, artist: String, rarity: String, hex: String
+    var url: URL?
+    var shiny: Bool
+}
+
+/// Up to 6 pulls scattered like photos on a table: slightly turned, overlapping, the rarest biggest and on top.
+struct PullCollage: View {
+    let tiles: [CollageTile]
+    // (x, y, size, turn) — biggest first; the first tile (rarest) takes the biggest spot and is drawn last.
+    private let slots: [(CGFloat, CGFloat, CGFloat, Double)] = [
+        (128, 118, 104, -3), (60, 62, 88, -8), (196, 56, 84, 6), (54, 166, 80, 5), (204, 170, 80, -6), (132, 30, 70, 2)]
+    var body: some View {
+        ZStack {
+            ForEach(Array(tiles.prefix(6).enumerated()).reversed(), id: \.offset) { i, t in
+                let s = slots[i]
+                tile(t, size: s.2)
+                    .rotationEffect(.degrees(s.3))
+                    .position(x: s.0, y: s.1)
+            }
+        }
+        .frame(width: 256, height: 220)
+    }
+    private func tile(_ t: CollageTile, size: CGFloat) -> some View {
+        let c = Color(hex: t.hex)
+        let shape = RoundedRectangle(cornerRadius: size * 0.12, style: .continuous)
+        return ZStack(alignment: .bottomLeading) {
+            if let u = t.url, let img = ThumbCache.image(u) {
+                // Tall cards (Epic, Moment): show the top of the art, not the title printed lower down.
+                Image(nsImage: img).resizable().scaledToFill().frame(width: size, height: size, alignment: .top).clipped()
+            } else {
+                LinearGradient(colors: [c.opacity(0.85), c.mix(.black, 0.55)], startPoint: .topLeading, endPoint: .bottomTrailing)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(t.rarity.uppercased()).font(.system(size: 8, weight: .heavy, design: .rounded)).foregroundStyle(.white.opacity(0.8))
+                    Text(t.title).font(.system(size: 11, weight: .bold, design: .rounded)).foregroundStyle(.white).lineLimit(2)
+                    Text(t.artist).font(.system(size: 9, weight: .medium)).foregroundStyle(.white.opacity(0.75)).lineLimit(1)
+                }
+                .padding(7)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(t.shiny ? Color(hex: "#FFD25A") : .white.opacity(0.85), lineWidth: t.shiny ? 2.5 : 2))
+        .shadow(color: .black.opacity(0.5), radius: 8, y: 4)
+        .shadow(color: c.opacity(0.35), radius: 10)
+    }
+}
+
+/// "Your week" as a card that can be saved as a picture and shared.
+struct WeekRecapCard: View {
+    let r: WeekRecap
+    var body: some View {
+        let range = "\(r.from.formatted(.dateTime.day().month(.abbreviated))) – \(r.to.formatted(.dateTime.day().month(.abbreviated)))"
+        HStack(alignment: .top, spacing: 22) {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Your week").font(Theme.display(30)).foregroundStyle(Theme.ink)
+                    Text("Soundmap · \(range)").font(.callout.weight(.semibold)).foregroundStyle(Theme.muted)
+                }
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(r.quests.formatted()).font(.system(size: 54, weight: .heavy, design: .rounded)).foregroundStyle(Theme.accent)
+                    Text("quests").font(.title3.weight(.bold)).foregroundStyle(Theme.ink)
+                }
+                let stats: [(String, String)] = [
+                    (r.merged.formatted(), "songs merged"), (r.xp > 0 ? "+\(r.xp.formatted())" : "—", "XP"),
+                    (r.drops.formatted(), "drops pulled"), (r.trades.formatted(), "trades"),
+                    (r.coinsSpent.formatted(), "coins spent"), (r.coinsFromSales.formatted(), "coins from sales"),
+                    (r.offers.formatted(), "offers posted"), (r.prizes > 0 ? "\(r.prizes)" : "—", "event prizes")]
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 96, maximum: 130), alignment: .leading)], alignment: .leading, spacing: 12) {
+                    ForEach(stats, id: \.1) { s in
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(s.0).font(.system(size: 19, weight: .bold, design: .rounded)).foregroundStyle(Theme.ink).monospacedDigit()
+                            Text(s.1).font(.caption).foregroundStyle(Theme.muted)
+                        }
+                    }
+                }
+                // Where the app comes from: a link here, plain text on a saved picture.
+                Link(destination: URL(string: "https://github.com/ZephyrPotts/soundmap-stat-tools")!) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "link").font(.system(size: 9, weight: .semibold))
+                        Text("github.com/ZephyrPotts/soundmap-stat-tools").lineLimit(1)
+                    }
+                    .fixedSize()
+                    .font(.caption2).foregroundStyle(Theme.muted.opacity(0.8))
+                }
+                .buttonStyle(.plain)
+                .help("Open the Soundmap Stat Tools page on GitHub")
+            }
+            Spacer(minLength: 0)
+            if !r.collage.isEmpty {
+                VStack(spacing: 6) {
+                    PullCollage(tiles: r.collage)
+                    Text("This week's pulls").font(.caption.weight(.semibold)).foregroundStyle(Theme.muted)
+                }
+            }
+        }
+        .padding(24)
+        .background(
+            ZStack {
+                Theme.base
+                RadialGradient(colors: [Theme.accent.opacity(0.22), .clear], center: .topLeading, startRadius: 10, endRadius: 420)
+                RadialGradient(colors: [Color(hex: "#7B4DFF").opacity(0.16), .clear], center: .bottomTrailing, startRadius: 10, endRadius: 380)
+            }
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(.white.opacity(0.08)))
+    }
+
+    /// Renders the card to a PNG and asks where to save it.
+    @MainActor static func save(_ r: WeekRecap) {
+        let v = WeekRecapCard(r: r).frame(width: 720).padding(20).background(Theme.base).environment(\.colorScheme, .dark)
+        let renderer = ImageRenderer(content: v); renderer.scale = 2
+        guard let img = renderer.cgImage else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.png]
+        panel.nameFieldStringValue = "Soundmap week \(DayStats.key(Date())).png"
+        guard panel.runModal() == .OK, let url = panel.url,
+              let d = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else { return }
+        CGImageDestinationAddImage(d, img, nil); CGImageDestinationFinalize(d)
+    }
+}
+
+/// Every recent drop as a bar coloured by rarity (rarer = taller); kept cards show their picture above their bar.
+struct PullTimeline: View {
+    @ObservedObject var e: Engine
+    @State private var hovered: Int?
+    var body: some View {
+        let pulls = Array(e.history.filter { $0.action != "received" }.suffix(160))
+        let rank = { (x: String) in e.cats.rarities.firstIndex { $0.name == x } ?? 0 }
+        let pics = Dictionary(e.showcase.map { (squash($0.title) + "|" + squash($0.artist), $0) }, uniquingKeysWith: { a, _ in a })
+        let lastEpic = pulls.lastIndex { ShowcaseItem.isTallRarity($0.rarity) || $0.rarity.lowercased().hasPrefix("lyric") }
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Pull timeline").font(Theme.heading).foregroundStyle(Theme.ink)
+                Text(pulls.isEmpty ? "Your drops will line up here." : "Last \(pulls.count) drops · \(lastEpic.map { "\(pulls.count - 1 - $0) since the last Epic, Moment or Lyrics" } ?? "no Epic, Moment or Lyrics yet")")
+                    .font(.callout).foregroundStyle(Theme.muted).lineLimit(1)
+                Spacer()
+                if let i = hovered, i < pulls.count {
+                    let p = pulls[i]
+                    Text("\(p.title) — \(p.artist) · \(p.rarity)\(p.action == "sold" ? " · sold" : "")")
+                        .font(.callout.weight(.semibold)).foregroundStyle(e.color(rarity: p.rarity)).lineLimit(1)
+                }
+            }
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(alignment: .bottom, spacing: 3) {
+                        ForEach(Array(pulls.enumerated()), id: \.offset) { i, p in
+                            let k = squash(p.title) + "|" + squash(p.artist)
+                            VStack(spacing: 4) {
+                                if let pic = pics[k], let img = ThumbCache.image(pic.displayURL) {
+                                    Image(nsImage: img).resizable().scaledToFill().frame(width: 30, height: 30)
+                                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(e.color(rarity: p.rarity), lineWidth: 1.5))
+                                        .shadow(color: e.color(rarity: p.rarity).opacity(0.7), radius: 5)
+                                }
+                                Capsule().fill(e.color(rarity: p.rarity).opacity(p.action == "sold" ? 0.45 : 1))
+                                    .frame(width: 6, height: 12 + 48 * CGFloat(min(rank(p.rarity), 4)) / 4)
+                                    .scaleEffect(hovered == i ? 1.25 : 1, anchor: .bottom)
+                            }
+                            .id(i)
+                            .onHover { h in
+                                if h { hovered = i; Haptic.tap() } else if hovered == i { hovered = nil }
+                            }
+                        }
+                    }
+                    .frame(height: 104, alignment: .bottom)
+                    .padding(.horizontal, 4)
+                    .animation(.spring(response: 0.25, dampingFraction: 0.7), value: hovered)
+                }
+                .onAppear { proxy.scrollTo(pulls.count - 1, anchor: .trailing) }
+            }
+        }
+        .padding(20)
+        .hoverCard(.purple, radius: 22, lift: 1.004)
+    }
+}
+
+/// Artists the bot knows are full, or a spot or two from full: how close, and what it has done about it.
+struct ArtistMetersCard: View {
+    var body: some View {
+        let notes = ArtistBook.shared.notes.values.sorted { a, b in
+            (a.room ?? 0, a.name.lowercased()) < (b.room ?? 0, b.name.lowercased())
+        }
+        Card(title: "Artists near a full catalog", icon: "person.crop.circle.badge.checkmark", tint: .orange) {
+            if notes.isEmpty {
+                Text("When an artist's catalog fills up, the bot remembers them here and keeps room by selling.").font(.callout).subtle()
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(notes, id: \.name) { n in
+                        let free = min(2, max(0, n.room ?? 0))
+                        HStack(spacing: 12) {
+                            Text(n.name).font(.callout.weight(.semibold)).lineLimit(1).frame(width: 150, alignment: .leading)
+                            HStack(spacing: 3) {
+                                ForEach(0..<3, id: \.self) { i in
+                                    Capsule().fill(i < 3 - free ? (free == 0 ? Color.orange : Theme.accent) : Color.white.opacity(0.1))
+                                        .frame(width: 22, height: 7)
+                                }
+                            }
+                            Text(free == 0 ? "Full" : "\(free) spot\(free == 1 ? "" : "s") free")
+                                .font(.caption.weight(.bold)).foregroundStyle(free == 0 ? .orange : Theme.accent).frame(width: 80, alignment: .leading)
+                            if n.noSellableAt != nil {
+                                Text("nothing to sell").font(.caption2.weight(.bold)).padding(.horizontal, 6).padding(.vertical, 2)
+                                    .background(Capsule().fill(Color.red.opacity(0.18))).foregroundStyle(.red)
+                            }
+                            Spacer()
+                            Text("\(n.soldFromCollection) sold · \(n.rewardsSold) rewards sold · \(n.rewardsKept) kept · \(n.questsDone) quests")
+                                .font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - XP sphere
+
+/// A small glowing sphere in the dashboard header: your level in the middle, the ring fills toward the next level.
+/// Shows "!" until a Level & Rank screenshot has been uploaded. Click for the full card.
+struct XPSphere: View {
+    @ObservedObject var xp = XPTracker.shared
+    @State private var hover = false
+    @State private var showCard = false
+    @State private var floatGain: XPGain?
+    @State private var breathe = false
+    @State private var dropTarget = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private let size: CGFloat = 42
+
+    static let green = Color(hex: "#5BD16E")
+    static let gold = Color(hex: "#FFB020")
+    static let amber = Color(hex: "#FF9F2E")
+    /// The ring's colour: Soundmap green, gold during Double XP, amber while there's no level yet.
+    private var tint: Color { !xp.hasSnapshot ? Self.amber : xp.doubleActive ? Self.gold : Self.green }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            sphere
+                .contentShape(Circle())
+                .onHover { h in
+                    if h && !hover { Haptic.tap() }
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { hover = h }
+                }
+                .onTapGesture { hover = false; showCard.toggle() }
+                .popover(isPresented: $showCard, arrowEdge: .bottom) { XPCard(xp: xp) }
+                .onDrop(of: [.fileURL], isTargeted: $dropTarget) { items in
+                    guard let item = items.first else { return false }
+                    _ = item.loadObject(ofClass: URL.self) { url, _ in
+                        if let url { Task { @MainActor in _ = await XPCard.importScreenshot(url) } }
+                    }
+                    return true
+                }
+                // A brief overview while hovering; the full card is a click away.
+                .overlay(alignment: .topTrailing) {
+                    if hover && !showCard {
+                        XPOverview(xp: xp).offset(y: size + 10)
+                            .transition(.opacity.combined(with: .offset(y: -4)))
+                            .allowsHitTesting(false)
+                    }
+                }
+            if xp.doubleActive { DoubleXPPill(xp: xp).transition(.scale.combined(with: .opacity)) }
+        }
+        .animation(.spring(response: 0.4, dampingFraction: 0.8), value: xp.doubleActive)
+        .onAppear {
+            breathe = true
+            if !xp.hasSnapshot && !XPSphere.askedThisLaunch { XPSphere.askedThisLaunch = true; showCard = true }
+        }
+        .onChange(of: xp.lastGain) { _, g in
+            guard let g else { return }
+            Haptic.tap()
+            withAnimation(.spring(response: 0.5, dampingFraction: 0.75)) { floatGain = g }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { withAnimation(.easeOut(duration: 0.4)) { if floatGain == g { floatGain = nil } } }
+        }
+    }
+    @MainActor static var askedThisLaunch = false
+
+    /// Flat and quiet: a dark disc, a coloured progress ring with a soft glow, the level in the middle.
+    private var sphere: some View {
+        ZStack {
+            Circle().fill(Theme.panel)
+                .shadow(color: tint.opacity(breathe && !reduceMotion ? 0.45 : 0.25), radius: hover || dropTarget ? 12 : 8)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 2.4).repeatForever(autoreverses: true), value: breathe)
+            Circle().strokeBorder(.white.opacity(0.07), lineWidth: 1)
+            Circle().stroke(tint.opacity(0.16), lineWidth: 3.5).padding(3)
+            if xp.hasSnapshot {
+                Circle().trim(from: 0, to: max(0.02, xp.progress))
+                    .stroke(tint, style: StrokeStyle(lineWidth: 3.5, lineCap: .round))
+                    .rotationEffect(.degrees(-90)).padding(3)
+                    .shadow(color: tint.opacity(0.6), radius: 3)
+                    .animation(reduceMotion ? nil : .spring(response: 1, dampingFraction: 0.85), value: xp.progress)
+            } else {
+                Circle().stroke(tint.opacity(0.7), style: StrokeStyle(lineWidth: 2, dash: [3, 4])).padding(4)
+            }
+            if let lv = xp.level {
+                Text("\(lv)").font(.system(size: lv >= 1000 ? 11 : 13, weight: .heavy, design: .rounded)).foregroundStyle(Theme.ink)
+                    .minimumScaleFactor(0.6).contentTransition(.numericText())
+            } else {
+                Text("!").font(.system(size: 19, weight: .black, design: .rounded)).foregroundStyle(tint)
+            }
+        }
+        .frame(width: size, height: size)
+        .scaleEffect(hover && !reduceMotion ? 1.08 : 1)
+        .overlay(alignment: .top) {
+            if let g = floatGain {
+                Text("+\(g.xp) XP").font(.system(size: 11, weight: .heavy, design: .rounded)).foregroundStyle(tint)
+                    .fixedSize().shadow(color: .black.opacity(0.5), radius: 2)
+                    .offset(y: -18).transition(.asymmetric(insertion: .offset(y: 10).combined(with: .opacity), removal: .opacity))
+            }
+        }
+    }
+}
+
+/// "2× XP · 8:36:44" next to the sphere while a Double XP event is on.
+struct DoubleXPPill: View {
+    @ObservedObject var xp: XPTracker
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+            let left = max(0, Int((xp.doubleUntil ?? ctx.date).timeIntervalSince(ctx.date)))
+            HStack(spacing: 5) {
+                Image(systemName: "sparkle").font(.system(size: 10, weight: .bold))
+                Text("\(xp.multiplierText) XP").font(.system(size: 11, weight: .heavy, design: .rounded))
+                Text(String(format: "%d:%02d:%02d", left / 3600, left % 3600 / 60, left % 60))
+                    .font(.system(size: 11, weight: .semibold, design: .rounded)).monospacedDigit().opacity(0.75)
+            }
+            .foregroundStyle(XPSphere.gold)
+            .padding(.horizontal, 9).padding(.vertical, 5)
+            .background(Capsule().fill(XPSphere.gold.opacity(0.12)))
+            .overlay(Capsule().strokeBorder(XPSphere.gold.opacity(0.35)))
+            .fixedSize()
+            .help("Double XP is on: everything the bot does counts \(xp.multiplierText) until the timer runs out")
+        }
+    }
+}
+
+/// The hover overview: level, bar, XP to go, what's been tracked, Double XP — or what's missing.
+struct XPOverview: View {
+    @ObservedObject var xp: XPTracker
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if let lv = xp.level {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Level \(lv)").font(.system(size: 15, weight: .heavy, design: .rounded)).foregroundStyle(Theme.ink)
+                    Spacer()
+                    Text("\(Int((xp.progress * 100).rounded()))%").font(.system(size: 13, weight: .bold, design: .rounded))
+                        .foregroundStyle(xp.doubleActive ? XPSphere.gold : XPSphere.green).monospacedDigit()
+                }
+                GeometryReader { g in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(.white.opacity(0.1))
+                        Capsule().fill(xp.doubleActive ? XPSphere.gold : XPSphere.green).frame(width: max(5, g.size.width * xp.progress))
+                    }
+                }
+                .frame(height: 5)
+                Text(xp.levelledUp ? "Level up reached — upload a new screenshot" : "\(xp.remaining.formatted()) XP to level \(lv + 1)")
+                    .font(.caption).foregroundStyle(Theme.muted).monospacedDigit()
+                Text("+\(xp.gained.formatted()) XP tracked since your screenshot").font(.caption).foregroundStyle(Theme.muted).monospacedDigit()
+                if let f = xp.forecast { Text("Level \(lv + 1) in \(f) at your pace").font(.caption.weight(.semibold)).foregroundStyle(Theme.ink.opacity(0.85)) }
+                if xp.doubleActive {
+                    Text("Double XP on — counting \(xp.multiplierText)").font(.caption.weight(.semibold)).foregroundStyle(XPSphere.gold)
+                }
+                Text("Click for details").font(.caption2).foregroundStyle(Theme.muted.opacity(0.7))
+            } else {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.circle.fill").foregroundStyle(XPSphere.amber)
+                    Text("Unable to read your level").font(.system(size: 13, weight: .bold, design: .rounded)).foregroundStyle(Theme.ink)
+                }
+                Text("Please upload an image of Soundmap's Level & Rank screen: click here, or drop the image on this circle.")
+                    .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(12)
+        .frame(width: 230, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.base.opacity(0.97)))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(.white.opacity(0.1)))
+        .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
+    }
+}
+
+func compact(_ n: Int) -> String {
+    n >= 1_000_000 ? String(format: "%.1fM", Double(n) / 1_000_000) : n >= 10_000 ? "\(n / 1000)k" : n.formatted()
+}
+
+/// Test helper: the "!" sphere, as shown before a screenshot is uploaded.
+struct XPSphereEmptyPreview: View {
+    var body: some View { XPOverview(xp: XPTracker.shared) }
+}
+
+
+extension Color {
+    /// This colour blended toward another (0 = self, 1 = other).
+    func mix(_ other: Color, _ t: Double) -> Color {
+        let a = NSColor(self).usingColorSpace(.sRGB) ?? .gray, b = NSColor(other).usingColorSpace(.sRGB) ?? .gray
+        return Color(red: a.redComponent + (b.redComponent - a.redComponent) * t,
+                     green: a.greenComponent + (b.greenComponent - a.greenComponent) * t,
+                     blue: a.blueComponent + (b.blueComponent - a.blueComponent) * t)
+    }
+}
+
+/// The full card, laid out like Soundmap's Level & Rank screen: level and XP bar,
+/// then what the bot has added since your screenshot.
+struct XPCard: View {
+    @ObservedObject var xp: XPTracker
+    @State private var error: String?
+    @State private var busy = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let s = xp.snapshot { filled(s) } else { empty }
+            if let e = error { Text(e).font(.caption).foregroundStyle(.orange) }
+            HStack {
+                Button(xp.hasSnapshot ? "Update from screenshot…" : "Upload screenshot…") { pick() }
+                    .buttonStyle(PillButtonStyle(fill: xp.hasSnapshot ? Color.white.opacity(0.12) : Theme.accent, ink: xp.hasSnapshot ? Theme.ink : .black))
+                    .disabled(busy)
+                if busy { ProgressView().controlSize(.small) }
+                Spacer()
+            }
+        }
+        .padding(18)
+        .frame(width: 330)
+        .background(Theme.base)
+    }
+
+    private func panel<C: View>(_ color: String, @ViewBuilder _ c: () -> C) -> some View {
+        VStack(spacing: 6) { c() }
+            .frame(maxWidth: .infinity).padding(.vertical, 14)
+            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color(hex: color)))
+    }
+
+    private var doubleBanner: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+            let left = max(0, Int((xp.doubleUntil ?? ctx.date).timeIntervalSince(ctx.date)))
+            HStack(spacing: 8) {
+                Image(systemName: "sparkle").font(.system(size: 13, weight: .bold)).foregroundStyle(Color(hex: "#FFB020"))
+                Text("Double XP").font(.system(size: 13, weight: .heavy, design: .rounded)).foregroundStyle(Color(hex: "#FFC94D"))
+                Text("· XP counts \(xp.multiplierText)").font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.75))
+                Spacer()
+                Text(String(format: "%d:%02d:%02d left", left / 3600, left % 3600 / 60, left % 60))
+                    .font(.caption.weight(.bold)).monospacedDigit().foregroundStyle(.white.opacity(0.8))
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(hex: "#3A2508")))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color(hex: "#FFB020").opacity(0.45)))
+        }
+    }
+
+    private func filled(_ s: XPSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if xp.doubleActive { doubleBanner }
+            panel("#3A3310") {
+                Text("\(xp.level ?? s.level)").font(.system(size: 34, weight: .heavy, design: .rounded)).foregroundStyle(.white)
+                    .contentTransition(.numericText())
+                Text("Personal Level").font(.callout.weight(.semibold)).foregroundStyle(.white.opacity(0.6))
+            }
+            panel("#2A1550") {
+                Text(xp.levelledUp ? "Level up! Upload a new screenshot" : "\(xp.remaining.formatted())xp to level up")
+                    .font(.system(size: 14, weight: .bold, design: .rounded)).foregroundStyle(.white).monospacedDigit()
+                    .contentTransition(.numericText())
+                HStack(spacing: 8) {
+                    Text("Lv. \(s.level)").font(.caption.weight(.bold)).foregroundStyle(.white)
+                    GeometryReader { g in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(.white)
+                            Capsule().fill(Color(hex: "#5FD16E")).frame(width: max(8, g.size.width * xp.progress))
+                                .animation(.spring(response: 0.9, dampingFraction: 0.85), value: xp.progress)
+                        }
+                    }
+                    .frame(height: 14)
+                    Text("Lv. \(s.level + 1)").font(.caption.weight(.bold)).foregroundStyle(.white)
+                }
+                .padding(.horizontal, 14)
+                Text("⏳ XP Progression").font(.callout.weight(.semibold)).foregroundStyle(.white.opacity(0.6))
+            }
+            // What the bot added since the screenshot.
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("+\(xp.gained.formatted()) XP tracked").font(Theme.figure).foregroundStyle(Color(hex: "#9BF5A8"))
+                    Spacer()
+                    Text("since \(s.at.formatted(.dateTime.day().month(.abbreviated).hour().minute()))").font(.caption).foregroundStyle(Theme.muted)
+                }
+                HStack(spacing: 8) {
+                    ForEach(["Drops", "Quests", "Trades"], id: \.self) { k in
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text((xp.bySource[k] ?? 0).formatted()).font(.system(size: 13, weight: .bold, design: .rounded)).foregroundStyle(Theme.ink).monospacedDigit()
+                            Text(k).font(.caption2).foregroundStyle(Theme.muted)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8).background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.panel))
+                    }
+                }
+                ForEach(xp.recent.prefix(4)) { g in
+                    HStack {
+                        Text(g.detail).font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
+                        Spacer()
+                        Text("+\(g.xp)").font(.caption.weight(.bold)).foregroundStyle(Theme.ink).monospacedDigit()
+                    }
+                }
+                if let f = xp.forecast, let r = xp.ratePerHour {
+                    HStack(spacing: 6) {
+                        Image(systemName: "calendar.badge.clock").foregroundStyle(XPSphere.green)
+                        Text("Level \(s.level + 1) in \(f)").font(.caption.weight(.bold)).foregroundStyle(Theme.ink)
+                        Text("· \(Int(r.rounded()).formatted()) XP an hour lately").font(.caption).foregroundStyle(Theme.muted)
+                    }
+                }
+                if let c = xp.lastCheck { Text(c).font(.caption2).foregroundStyle(Theme.muted) }
+                Toggle("Soundmap Pro (1.3× XP, 2.6× in Double XP)", isOn: $xp.pro).toggleStyle(.switch).controlSize(.mini)
+                    .font(.caption).foregroundStyle(Theme.muted)
+                Text("Counts songs collected from drops (by rarity, shinies 300), quests (20), new artists and new traders (20), times any Double XP event the bot sees on the map. Upload a new screenshot any time to correct it.")
+                    .font(.caption2).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var empty: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                ZStack { Circle().fill(XPSphere.amber.opacity(0.15)); Circle().strokeBorder(XPSphere.amber.opacity(0.7), style: StrokeStyle(lineWidth: 1.5, dash: [3, 3]))
+                    Text("!").font(.system(size: 17, weight: .black, design: .rounded)).foregroundStyle(XPSphere.amber) }
+                    .frame(width: 30, height: 30)
+                Text("Unable to read your level").font(Theme.heading).foregroundStyle(Theme.ink)
+            }
+            Text("Please upload an image. In Soundmap, open your profile's **Level & Rank** screen and take a screenshot of the top part, laid out like the example below. Then upload it here or drop it on the circle. The bot reads your level, XP to level up and the bar, then keeps it up to date as it plays.")
+                .font(.callout).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+            // An example of the part of the screen that's read.
+            VStack(spacing: 6) {
+                panel("#3A3310") { Text("218").font(.system(size: 22, weight: .heavy, design: .rounded)).foregroundStyle(.white)
+                    Text("Personal Level").font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.6)) }
+                panel("#2A1550") { Text("189495xp to level up").font(.caption.weight(.bold)).foregroundStyle(.white)
+                    Text("Lv. 218  ▬▬▬▬▬▬▭▭▭▭  Lv. 219").font(.caption2.weight(.bold)).foregroundStyle(.white.opacity(0.8)) }
+            }
+            .scaleEffect(0.92).opacity(0.85)
+        }
+    }
+
+    private func pick() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        panel.allowsMultipleSelection = false
+        panel.message = "Choose a screenshot of Soundmap's Level & Rank screen"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        busy = true; error = nil
+        Task { @MainActor in
+            error = await XPCard.importScreenshot(url)
+            busy = false
+        }
+    }
+
+    /// Reads the screenshot and starts tracking from it. Returns an error to show, or nil.
+    @MainActor static func importScreenshot(_ url: URL) async -> String? {
+        let snap: XPSnapshot? = await Task.detached(priority: .userInitiated) {
+            guard let src = CGImageSourceCreateWithURL(url as CFURL, nil), let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+            return XPTracker.read(img)
+        }.value
+        guard let snap else { return "Unable to read that image. Please upload a screenshot of the Level & Rank screen with “Personal Level” and “xp to level up” in view." }
+        XPTracker.shared.use(snap)
+        Engine.shared.note("⭐ Level \(snap.level) loaded from a screenshot: \(snap.xpToLevel.formatted()) XP to level up (\(Int((snap.progress * 100).rounded()))% of the way)")
+        Haptic.tap()
+        return nil
+    }
+}
+
+/// The symbol for an event prize kind; coins get the drawn coin.
+struct EventKindIcon: View {
+    let kind: String
+    var size: CGFloat = 14
+    var body: some View {
+        switch kind {
+        case "coins": CoinView(size: size)
+        case "gems": Image(systemName: "diamond.fill").font(.system(size: size * 0.85, weight: .semibold)).foregroundStyle(.cyan)
+        case "tickets": Image(systemName: "ticket.fill").font(.system(size: size * 0.85, weight: .semibold)).foregroundStyle(.orange)
+        case "song": Image(systemName: "music.note").font(.system(size: size * 0.9, weight: .bold)).foregroundStyle(.purple)
+        default: Image(systemName: "gift.fill").font(.system(size: size * 0.85, weight: .semibold)).foregroundStyle(.pink)
+        }
+    }
+}
+
+/// One event prize: its picture lit by its own colour, then what was won, from what, and when.
+struct EventRewardCard: View {
+    let reward: EventReward
+    @State private var hover = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var body: some View {
+        let tint = Color(hex: reward.tint)
+        let width: CGFloat = 168
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        VStack(alignment: .leading, spacing: 0) {
+            ZStack {
+                RadialGradient(colors: [tint.opacity(0.55), tint.opacity(0.12), .clear], center: .center, startRadius: 4, endRadius: width * 0.7)
+                if let u = reward.url, let img = ThumbCache.image(u) {
+                    Image(nsImage: img).resizable().scaledToFill()
+                        .frame(width: width, height: width * 0.86).clipped()
+                } else {
+                    EventKindIcon(kind: reward.kind, size: 44)
+                }
+            }
+            .frame(width: width, height: width * 0.86)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    EventKindIcon(kind: reward.kind, size: 15)
+                    Text(reward.prize.capitalizedFirst).font(.system(size: 17, weight: .bold, design: .rounded)).foregroundStyle(.white).lineLimit(1)
+                }
+                Text(reward.found.map { "From the \($0)" } ?? "\(reward.event) event")
+                    .font(.caption.weight(.medium)).foregroundStyle(.white.opacity(0.72)).lineLimit(1)
+                Text((reward.found != nil ? "\(reward.event) · " : "") + reward.date.formatted(.dateTime.day().month(.abbreviated).hour().minute()))
+                    .font(.caption2).foregroundStyle(.white.opacity(0.5))
+            }
+            .padding(.horizontal, 13).padding(.vertical, 11)
+            .frame(width: width, alignment: .leading)
+            .background(LinearGradient(colors: [tint.opacity(0.3), Theme.panel], startPoint: .top, endPoint: .bottom))
+        }
+        .frame(width: width)
+        .background(Theme.panel)
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(.white.opacity(hover ? 0.35 : 0.12), lineWidth: 1))
+        .shadow(color: tint.opacity(hover ? 0.7 : 0.4), radius: hover ? 22 : 14, y: 7)
+        .scaleEffect(hover && !reduceMotion ? 1.04 : 1)
+        .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.7), value: hover)
+        .onHover { h in hover = h; if h { Haptic.tap() } }
+        .help("\(reward.event): \(reward.prize)")
+    }
+}
+
+extension String {
+    var capitalizedFirst: String { prefix(1).uppercased() + dropFirst() }
+}
+
+/// How a kept card is dressed, by rarity: Epic is holographic, Moment pulses red, Lyrics glows warm,
+/// Editions get a silver sweep, and a shiny (any rarity) gets a gold edge, a passing glint and twinkles.
+struct CardFX {
+    enum Theme { case plain, epic, moment, lyrics, edition }
+    var theme: Theme
+    var shiny: Bool
+    init(_ item: ShowcaseItem) {
+        let r = item.rarity.lowercased()
+        theme = r.hasPrefix("epic") ? .epic : r.hasPrefix("moment") ? .moment : r.hasPrefix("lyric") ? .lyrics : r.hasPrefix("edition") ? .edition : .plain
+        shiny = item.shiny
+    }
+    var animated: Bool { shiny || theme != .plain }
+    static let holo = [Color(hex: "#F7A8D8"), Color(hex: "#B9A6FF"), Color(hex: "#8FD3FF"), Color(hex: "#8EF0D0"), Color(hex: "#FFE3A8"), Color(hex: "#F7A8D8")]
+    static let gold = [Color(hex: "#FFE9A8"), Color(hex: "#FFB020"), Color(hex: "#FFF6DC"), Color(hex: "#E8961A"), Color(hex: "#FFE9A8")]
+    static let silver = [Color(hex: "#F2F4F8"), Color(hex: "#9AA3B2"), Color(hex: "#FFFFFF"), Color(hex: "#7E8796"), Color(hex: "#F2F4F8")]
+    var accent: Color? {
+        switch theme {
+        case .moment: return Color(hex: "#FF4A4A")
+        case .lyrics: return Color(hex: "#E0913A")
+        default: return nil
+        }
+    }
+}
+
+/// One kept card. Square artwork with a name strip, or — for Epic and Moment — the tall full-art card as the game shows it.
+/// Each rarity has its own look (see CardFX), and the card tilts toward the pointer with a soft light following it.
+struct ShowcaseCard: View {
+    let item: ShowcaseItem
+    let color: Color
+    var width: CGFloat
+    var showText = true
+    @State private var hover = false
+    @State private var pointer = CGPoint(x: 0.5, y: 0.5)     // 0…1 across the card
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var artHeight: CGFloat { item.isTall ? width * 1.56 : width }
+    private var stripHeight: CGFloat { showText && !item.isTall ? 78 : 0 }
+
+    var body: some View {
+        let fx = CardFX(item)
+        let tint = Color(hex: item.tint)
+        let shape = RoundedRectangle(cornerRadius: width * 0.09, style: .continuous)
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: reduceMotion || (!fx.animated && !hover))) { t in
+            let time = reduceMotion ? 0 : t.date.timeIntervalSinceReferenceDate
+            face(tint)
+                .overlay { surface(fx, time) }
+                .clipShape(shape)
+                .overlay { edge(fx, time, shape) }
+                .background { glow(fx, time, shape, tint) }
+        }
+        .rotation3DEffect(.degrees(hover && !reduceMotion ? Double(0.5 - pointer.y) * 12 : 0), axis: (x: 1, y: 0, z: 0), perspective: 0.5)
+        .rotation3DEffect(.degrees(hover && !reduceMotion ? Double(pointer.x - 0.5) * 14 : 0), axis: (x: 0, y: 1, z: 0), perspective: 0.5)
+        .scaleEffect(hover && !reduceMotion ? 1.04 : 1)
+        .animation(.spring(response: 0.35, dampingFraction: 0.75), value: hover)
+        .animation(.interactiveSpring(response: 0.25, dampingFraction: 0.8), value: pointer)
+        .onContinuousHover { phase in
+            switch phase {
+            case .active(let p):
+                if !hover { Haptic.tap() }
+                hover = true
+                pointer = CGPoint(x: min(1, max(0, p.x / width)), y: min(1, max(0, p.y / (artHeight + stripHeight))))
+            case .ended:
+                hover = false; pointer = CGPoint(x: 0.5, y: 0.5)
+            }
+        }
+        .contentShape(shape)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(item.rarity)\(item.shiny ? ", shiny" : ""): \(item.title) by \(item.artist)")
+        .accessibilityAddTraits(.isButton)
+    }
+
+    private func face(_ tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Group {
+                if let img = ThumbCache.image(item.displayURL) { Image(nsImage: img).resizable().scaledToFill() } else { Theme.panel }
+            }
+            .frame(width: width, height: artHeight)
+            .clipped()
+            if stripHeight > 0 {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Text(item.rarity.uppercased()).font(.system(size: 10, weight: .heavy, design: .rounded)).kerning(1)
+                            .padding(.horizontal, 8).padding(.vertical, 3).background(Capsule().fill(color)).foregroundStyle(.black)
+                        if item.shiny { Image(systemName: "sparkles").font(.system(size: 12, weight: .bold)).foregroundStyle(Color(hex: "#FFD25A")) }
+                    }
+                    Text(item.title).font(.system(size: 16, weight: .bold, design: .rounded)).foregroundStyle(.white).lineLimit(1)
+                    Text(item.artist).font(.caption.weight(.medium)).foregroundStyle(.white.opacity(0.7)).lineLimit(1)
+                }
+                .padding(.horizontal, 14)
+                .frame(width: width, height: stripHeight, alignment: .leading)
+                .background(LinearGradient(colors: [tint.opacity(0.35), Theme.panel], startPoint: .top, endPoint: .bottom))
+            }
+        }
+        .frame(width: width)
+        .background(Theme.panel)
+    }
+
+    /// Light on the card's surface: holographic foil (Epic), a silver sweep (Editions), a gold glint and twinkles (shiny),
+    /// and a soft spot of light under the pointer.
+    @ViewBuilder private func surface(_ fx: CardFX, _ time: Double) -> some View {
+        ZStack {
+            if fx.theme == .epic {
+                let drift = hover ? Double(pointer.x - 0.5) : sin(time * 0.5) * 0.5
+                LinearGradient(colors: CardFX.holo.map { $0.opacity(0.42) },
+                               startPoint: UnitPoint(x: -0.4 + drift, y: -0.2 + drift * 0.6), endPoint: UnitPoint(x: 1.4 + drift, y: 1.2 + drift * 0.6))
+                    .blendMode(.overlay)
+            }
+            if fx.theme == .edition { sweep(time, period: 5.5, colors: [.clear, .white.opacity(0.28), .clear], width: 0.35) }
+            if fx.shiny {
+                sweep(time, period: 3.6, colors: [.clear, Color(hex: "#FFF6DC").opacity(0.55), .clear], width: 0.22)
+                twinkles(time)
+            }
+            if hover && !reduceMotion {
+                RadialGradient(colors: [.white.opacity(0.22), .clear], center: UnitPoint(x: pointer.x, y: pointer.y),
+                               startRadius: 2, endRadius: width * 0.75)
+                    .blendMode(.plusLighter)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
+    /// A diagonal band of light that crosses the card once per period, then rests.
+    private func sweep(_ time: Double, period: Double, colors: [Color], width w: Double) -> some View {
+        let phase = (time.truncatingRemainder(dividingBy: period)) / (period * 0.45)     // crosses in the first 45%
+        let x = -0.5 + phase * 2.0
+        return LinearGradient(colors: colors, startPoint: UnitPoint(x: x - w, y: x - w - 0.3), endPoint: UnitPoint(x: x + w, y: x + w - 0.3))
+            .blendMode(.plusLighter)
+            .opacity(phase <= 1.05 ? 1 : 0)
+    }
+
+    private func twinkles(_ time: Double) -> some View {
+        let spots: [(CGFloat, CGFloat, CGFloat)] = [(0.18, 0.16, 13), (0.82, 0.28, 10), (0.7, 0.72, 12), (0.28, 0.6, 8)]
+        let h = artHeight
+        return ZStack {
+            ForEach(0..<spots.count, id: \.self) { i in
+                let a = max(0, sin(time * 1.6 + Double(i) * 1.9))
+                Image(systemName: "sparkle").font(.system(size: spots[i].2, weight: .bold))
+                    .foregroundStyle(Color(hex: "#FFF3C4"))
+                    .shadow(color: Color(hex: "#FFB020"), radius: 4)
+                    .scaleEffect(0.5 + a * 0.7).opacity(a)
+                    .position(x: width * spots[i].0, y: h * spots[i].1)
+            }
+        }
+        .frame(width: width, height: artHeight + stripHeight, alignment: .topLeading)
+    }
+
+    @ViewBuilder private func edge(_ fx: CardFX, _ time: Double, _ shape: RoundedRectangle) -> some View {
+        let turn = Angle.degrees(time.truncatingRemainder(dividingBy: 8) / 8 * 360)
+        if fx.shiny {
+            shape.strokeBorder(AngularGradient(colors: CardFX.gold, center: .center, angle: turn), lineWidth: 3)
+        } else if fx.theme == .epic {
+            shape.strokeBorder(AngularGradient(colors: CardFX.holo, center: .center, angle: turn), lineWidth: 2.5)
+        } else if fx.theme == .edition {
+            shape.strokeBorder(AngularGradient(colors: CardFX.silver, center: .center, angle: turn), lineWidth: 2)
+        } else if let c = fx.accent {
+            shape.strokeBorder(c.opacity(0.75), lineWidth: 1.5)
+        } else {
+            shape.strokeBorder(.white.opacity(hover ? 0.35 : 0.12), lineWidth: 1)
+        }
+    }
+
+    /// The light the card throws behind it.
+    @ViewBuilder private func glow(_ fx: CardFX, _ time: Double, _ shape: RoundedRectangle, _ tint: Color) -> some View {
+        let lift: Double = hover ? 1 : 0.7
+        if fx.theme == .epic {
+            shape.fill(AngularGradient(colors: CardFX.holo, center: .center, angle: .degrees(time.truncatingRemainder(dividingBy: 10) / 10 * 360)))
+                .blur(radius: hover ? 24 : 18).opacity(0.75 * lift).offset(y: 6)
+        } else if fx.shiny {
+            shape.fill(Color(hex: "#FFB020")).blur(radius: hover ? 22 : 16).opacity((0.45 + 0.15 * sin(time * 1.4)) * lift).offset(y: 6)
+        } else if let c = fx.accent {
+            shape.fill(c).blur(radius: hover ? 22 : 16).opacity((0.4 + 0.2 * sin(time * 1.8)) * lift).offset(y: 6)
+        } else {
+            shape.fill(tint).blur(radius: hover ? 24 : 16).opacity(0.5 * lift).offset(y: 8)
+        }
+    }
+}
+
 struct RewardsPage: View {
     @ObservedObject var e: Engine
     let columns = [GridItem(.adaptive(minimum: 150, maximum: 190), spacing: 18)]
@@ -4178,7 +8254,7 @@ struct RewardsPage: View {
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Quest rewards").font(Theme.display(28)).foregroundStyle(Theme.ink)
-                        Text(e.rewardShots.isEmpty ? "Songs you get from quests show up here while the app is open."
+                        Text(e.rewardShots.isEmpty ? "Kept while the app is open."
                              : "\(e.rewardShots.count) pictures, kept until the app quits.")
                             .font(.callout).foregroundStyle(Theme.muted)
                     }
@@ -4188,6 +8264,15 @@ struct RewardsPage: View {
                         Button("Delete all", role: .destructive) { e.deleteAllRewards() }
                     }
                 }
+                if e.rewardShots.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "photo.on.rectangle.angled").font(.system(size: 34)).foregroundStyle(Theme.muted)
+                        Text("No rewards yet").font(Theme.display(22)).foregroundStyle(Theme.ink)
+                        Text("Each song a quest gives you appears here. Epic and Lyrics cards are also kept on the Stats page.")
+                            .foregroundStyle(Theme.muted).multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity).padding(.vertical, 120)
+                }
                 LazyVGrid(columns: columns, alignment: .leading, spacing: 22) {
                     ForEach(e.rewardShots) { shot in
                         RewardThumb(shot: shot, color: e.color(rarity: shot.rarity), size: 150) { e.deleteReward(shot) }
@@ -4196,7 +8281,6 @@ struct RewardsPage: View {
             }
             .padding(28)
         }
-        .background(AppBackground())
     }
 }
 
@@ -4255,6 +8339,25 @@ struct Card<Content: View>: View {
 }
 
 /// Small rounded icon square — the one place a gradient is used.
+/// A round glass button with just a symbol (its name shows on hover and to VoiceOver), like a toolbar button.
+struct RoundIconButton: View {
+    let icon: String
+    let label: String
+    let action: () -> Void
+    @State private var hover = false
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: icon).font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.ink)
+                .frame(width: 36, height: 36)
+                .background(Circle().fill(Color.white.opacity(hover ? 0.16 : 0.09)))
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .help(label)
+        .accessibilityLabel(label)
+    }
+}
+
 struct IconTile: View {
     let icon: String
     let color: Color
@@ -4263,11 +8366,13 @@ struct IconTile: View {
     @Environment(\.colorSchemeContrast) var contrast
     var body: some View {
         let c = color.readable(scheme, contrast)
+        if icon == "coin" { CoinView(size: size) } else {
         Image(systemName: icon).font(.system(size: size * 0.5, weight: .semibold)).foregroundStyle(.white)
             .frame(width: size, height: size)
             .background(LinearGradient(colors: [c, c.opacity(0.72)], startPoint: .top, endPoint: .bottom),
                         in: RoundedRectangle(cornerRadius: size * 0.28, style: .continuous))
             .accessibilityHidden(true)
+        }
     }
 }
 
@@ -4358,7 +8463,7 @@ struct StatusDot: View {
 // MARK: - UI
 
 enum Page: String, CaseIterable, Identifiable {
-    case dashboard = "Dashboard", activity = "Activity", rewards = "Rewards", collection = "Collection", guide = "Guide", settings = "Settings"
+    case dashboard = "Dashboard", stats = "Stats", activity = "Activity", rewards = "Rewards", collection = "Collection", guide = "Guide", settings = "Settings"
     var id: String { rawValue }
     var color: Color {
         switch self {
@@ -4367,6 +8472,7 @@ enum Page: String, CaseIterable, Identifiable {
         case .collection: return .purple
         case .guide: return .teal
         case .rewards: return .pink
+        case .stats: return .orange
         case .settings: return .gray
         }
     }
@@ -4377,6 +8483,7 @@ enum Page: String, CaseIterable, Identifiable {
         case .collection: return "square.grid.2x2"
         case .guide: return "book.fill"
         case .rewards: return "photo.on.rectangle.angled"
+        case .stats: return "sparkles.rectangle.stack"
         case .settings: return "gearshape"
         }
     }
@@ -4385,13 +8492,15 @@ enum Page: String, CaseIterable, Identifiable {
 enum LogFilter: String, CaseIterable { case all = "All", quests = "Quests", trades = "Trades", drops = "Drops", problems = "Problems" }
 
 struct ContentView: View {
-    @StateObject var e = Engine()
+    @ObservedObject var e = Engine.shared
     @AppStorage("lastPage") var lastPage = Page.dashboard.rawValue
     var page: Page? { Page(rawValue: lastPage) ?? .dashboard }
     var pageBinding: Binding<Page?> { Binding(get: { Page(rawValue: lastPage) ?? .dashboard }, set: { lastPage = ($0 ?? .dashboard).rawValue }) }
     @State var showAccount = false
     @State var logFilter: LogFilter = .all
     @State var settingsQuery = ""
+    @State var headerWidth: CGFloat = 0
+    @AppStorage("snowTheme") var snowTheme = true
     @State var settingsCategory: SettingsCategory = .quests
     @Environment(\.colorScheme) var scheme
     @Environment(\.colorSchemeContrast) var contrast
@@ -4412,13 +8521,17 @@ struct ContentView: View {
             Group {
                 switch page ?? .dashboard {
                 case .dashboard: dashboard
-                case .activity: activity.background(AppBackground())
-                case .collection: collection.background(AppBackground())
-                case .guide: GuidePage().background(AppBackground())
+                case .activity: activity
+                case .collection: collection
+                case .guide: GuidePage()
                 case .rewards: RewardsPage(e: e)
-                case .settings: settings.searchable(text: $settingsQuery, placement: .toolbar, prompt: "Search settings").background(AppBackground())
+                case .stats: StatsPage(e: e)
+                case .settings: settings.searchable(text: $settingsQuery, placement: .toolbar, prompt: "Search settings")
                 }
             }
+            // One background behind every page, edge to edge (pages narrower than the window used to show bands).
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(AppBackground(snow: page != .settings))
             .navigationTitle((page ?? .dashboard).rawValue)
             .toolbar {
                 if e.running {
@@ -4446,8 +8559,10 @@ struct ContentView: View {
         .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in
             if !(e.screenOK && e.axOK) { e.refreshPermissions() }
             e.pruneRewards()
+            e.scheduleTick()
+            if Int(Date().timeIntervalSince1970) % 3600 < 2 { Task { await e.checkForUpdate() } }
         }
-        .onAppear { e.publishWidget(force: true); e.checkNotifyPermission(); e.refreshHotkeys() }
+        .onAppear { e.publishWidget(force: true); e.checkNotifyPermission(); e.refreshHotkeys(); Task { await e.checkForUpdate() } }
     }
 
     // MARK: sidebar footer (account)
@@ -4470,6 +8585,26 @@ struct ContentView: View {
         .buttonStyle(.plain)
         .padding(.horizontal, 10).padding(.top, 10)
         .popover(isPresented: $showAccount, arrowEdge: .trailing) { account }
+        .safeAreaInset(edge: .top) {
+            if let u = e.updateAvailable {
+                Button { NSWorkspace.shared.open(u.url) } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.down.circle.fill").foregroundStyle(.black)
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text("Version \(u.version) is out").font(.callout.weight(.semibold)).foregroundStyle(.black)
+                            Text("Download from GitHub").font(.caption).foregroundStyle(.black.opacity(0.7))
+                        }
+                        Spacer()
+                    }
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Theme.accent))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 10).padding(.top, 8)
+                .help("Opens the release page. Install it the same way as before; your settings and permissions are kept.")
+            }
+        }
         .safeAreaInset(edge: .bottom) {
             Text(appVersionText).font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -4497,7 +8632,8 @@ struct ContentView: View {
     /// middle (that part alone scrolls if the window is very small), reward pictures pinned at the bottom.
     var dashboard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            header
+            header.zIndex(5)
+            if SnowTheme.on(snowTheme) { LightString().padding(.top, -8).padding(.bottom, -2) }
             if !(e.screenOK && e.axOK) { permissionBanner }
             nowStrip
             ScrollView {
@@ -4512,6 +8648,8 @@ struct ContentView: View {
                             (e.mode == .quests ? AnyView(controls) : AnyView(nextUp))
                         }
                     }
+                    if e.mode == .drops { dropControlsCard }
+                    if !e.running, let r = e.runs.last { lastRunCard(r) }
                     ribbon
                 }
             }
@@ -4521,7 +8659,7 @@ struct ContentView: View {
         }
         .padding(.horizontal, 24).padding(.vertical, 18)
         .frame(maxWidth: 1100, maxHeight: .infinity, alignment: .topLeading)
-        .background(AppBackground())
+        .frame(maxWidth: .infinity)
     }
 
     // MARK: now — what the bot is doing, how far the quest is, and when the next action happens
@@ -4534,7 +8672,7 @@ struct ContentView: View {
                         Text(nowTitle).font(Theme.display(19)).foregroundStyle(Theme.ink).lineLimit(1).truncationMode(.tail)
                         if e.mode == .quests, e.running, e.questStep >= 2, e.questNeeded > 0 {
                             Text("\(min(e.questAdded, e.questNeeded)) of \(e.questNeeded) songs")
-                                .font(.callout.monospacedDigit()).foregroundStyle(Theme.muted).lineLimit(1).fixedSize()
+                                .font(.callout.monospacedDigit()).foregroundStyle(Theme.muted).lineLimit(1).fixedSize().layoutPriority(1)
                         }
                     }
                     if e.mode == .quests { questSteps } else {
@@ -4556,7 +8694,7 @@ struct ContentView: View {
                                           ("Trades", e.lifeTrades, e.tradesDone), ("Offers", e.lifeOffers, e.offersPosted),
                                           ("Sold", e.lifeSold, 0)] + (e.traderPlus ? [("Re-rolls", e.lifeRerolls, e.rerollsDone)] : [])
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 0) {
+            HStack(alignment: .top, spacing: 10) {
                 ForEach(tiles, id: \.0) { t in
                     VStack(alignment: .leading, spacing: 2) {
                         Text(t.1 < 0 ? "–" : fmt(t.1)).font(Theme.display(t.0 == "Quests" ? 30 : 22)).monospacedDigit().foregroundStyle(Theme.ink)
@@ -4565,9 +8703,9 @@ struct ContentView: View {
                             Text(t.0).foregroundStyle(Theme.muted)
                             if t.2 > 0 { Text("+\(t.2)").foregroundStyle(Theme.accent).monospacedDigit() }
                         }
-                        .font(.caption).lineLimit(1)
+                        .font(.caption).lineLimit(1).minimumScaleFactor(0.7)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 }
             }
             Text(rateText).font(.caption).foregroundStyle(Theme.muted)
@@ -4601,9 +8739,10 @@ struct ContentView: View {
                     }
                     .frame(height: 6)
                     Text(names[i]).font(.caption.weight(step == n ? .bold : .regular))
-                        .foregroundStyle(step >= n ? Theme.ink : Theme.muted).lineLimit(1)
+                        .foregroundStyle(step >= n ? Theme.ink : Theme.muted).lineLimit(1).minimumScaleFactor(0.7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxWidth: .infinity)
+                .frame(minWidth: 0, maxWidth: .infinity)
             }
         }
         .accessibilityElement(children: .ignore)
@@ -4619,13 +8758,17 @@ struct ContentView: View {
                 .font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
             Text(next.map { clock($0.at.timeIntervalSince(now)) } ?? (e.running ? "Now" : "--:--"))
                 .font(Theme.display(28)).monospacedDigit().foregroundStyle(next == nil && e.running ? Theme.accent : Theme.ink)
+                .lineLimit(1).minimumScaleFactor(0.6)
                 .contentTransition(.numericText(countsDown: true))
-            HStack(spacing: 12) {
-                ForEach(timers.filter { $0.name != next?.name }, id: \.name) { t in
-                    Text(e.running ? "\(t.name) \(t.at <= now ? "due" : clock(t.at.timeIntervalSince(now)))" : idleTimerText(t.name))
-                        .font(.caption.monospacedDigit()).foregroundStyle(Theme.muted).lineLimit(1).fixedSize()
-                }
+            let others = timers.filter { $0.name != next?.name }
+            let label = { (t: (name: String, at: Date)) in
+                e.running ? "\(t.name) \(t.at <= now ? "due" : clock(t.at.timeIntervalSince(now)))" : idleTimerText(t.name) }
+            // One line when it fits, otherwise one timer per line (never cut off at the card's edge).
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) { ForEach(others, id: \.name) { t in Text(label(t)).lineLimit(1).fixedSize() } }
+                VStack(alignment: .leading, spacing: 2) { ForEach(others, id: \.name) { t in Text(label(t)).lineLimit(1).minimumScaleFactor(0.8) } }
             }
+            .font(.caption.monospacedDigit()).foregroundStyle(Theme.muted)
         }
     }
 
@@ -4643,7 +8786,29 @@ struct ContentView: View {
     }
 
     /// Status on the left, mode and the one primary action on the right. No card around it.
+    /// The header in one row when there's room; on a narrow window the controls move to a second row so
+    /// the status text, XP circle and buttons keep their size.
     var header: some View {
+        Group {
+            // Room needed for one row grows with what's showing: Pause/Resume while running, the Double XP timer.
+            let oneRow: CGFloat = 900 + (e.running ? 120 : 0) + (XPTracker.shared.doubleActive ? 170 : 0) + (e.mode == .drops ? 110 : 0)
+            if headerWidth >= oneRow || headerWidth == 0 {
+                HStack(alignment: .center, spacing: 14) { headerStatus; Spacer(minLength: 8); XPSphere(); headerControls }
+            } else {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(alignment: .center, spacing: 14) { headerStatus; Spacer(minLength: 8); XPSphere() }
+                        .zIndex(1)      // the hover card opens over the controls row, not under it
+                    HStack(spacing: 10) {
+                        if headerWidth < 600 { headerControls } else { Spacer(minLength: 0); headerControls }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                }
+            }
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { headerWidth = $0 }
+    }
+
+    private var headerStatus: some View {
         HStack(alignment: .center, spacing: 14) {
             StatusDot(on: e.running, paused: e.paused)
             VStack(alignment: .leading, spacing: 3) {
@@ -4651,13 +8816,20 @@ struct ContentView: View {
                     .font(Theme.display(26)).foregroundStyle(e.paused ? Theme.pause : Theme.ink).lineLimit(1).fixedSize()
                 Text(e.running ? e.phaseText : "\(e.mode.rawValue) mode, ready to start\(e.shortcuts[.stop].map { " · \($0.label) stops" } ?? "")\(e.shortcuts[.pause].map { ", \($0.label) pauses" } ?? "")")
                     .font(.callout).foregroundStyle(Theme.muted).lineLimit(1)
+                    .help(e.running ? e.phaseText : "")
             }
-            Spacer()
+        }
+        .layoutPriority(1)
+    }
+
+    @ViewBuilder private var headerControls: some View {
             OptionPills(options: Mode.allCases, selection: $e.mode) { $0.rawValue }
                 .padding(4).glassEffect(.regular, in: Capsule())
+                .snowCap(20)
                 .disabled(e.running).opacity(e.running ? 0.6 : 1)
             if e.mode == .drops {
                 Button("Test scan") { e.testScan() }.buttonStyle(PillButtonStyle(fill: Color.white.opacity(0.12), ink: Theme.ink)).disabled(e.running)
+                    .lineLimit(1).fixedSize()
             }
             if e.running {
                 Button(e.paused ? "Resume" : "Pause") { e.togglePause() }
@@ -4666,8 +8838,8 @@ struct ContentView: View {
             }
             Button(e.running ? "Stop" : "Start") { e.toggle() }
                 .buttonStyle(PillButtonStyle(fill: e.running ? Theme.stop : Theme.accent, ink: e.running ? .white : .black))
+                .snowCap(20)
                 .keyboardShortcut(.defaultAction)
-        }
     }
 
     var permissionBanner: some View {
@@ -4713,16 +8885,36 @@ struct ContentView: View {
             controlRow("Offers per visit") {
                 OptionPills(options: Array(Set([1, 2, 3, 5, 10, 15, 20, e.offersPerVisit])).sorted(), selection: $e.offersPerVisit) { "\($0)" }
             }
-            controlRow("Speed") {
+            controlRow("Re-check quests") {
+                OptionPills(options: Array(Set([0, 1, 3, 5, 10, 30, e.questRetryMin])).sorted(), selection: $e.questRetryMin) { $0 == 0 ? "Constant" : "\($0) min" }
+            }
+            controlRow("Patience") {
                 OptionPills(options: Speed.allCases, selection: $e.speed) { $0.rawValue }
-                Text(e.speed == .fast ? "Quickest, for a fast connection" : e.speed == .balanced ? "Waits for each screen to load" : "Extra time for a slow connection")
+                Text(e.speed == .rapid ? "Barely waits — best on a fast phone and connection" : e.speed == .fast ? "Quick, for a fast connection" : e.speed == .balanced ? "Waits for each screen to load" : "Extra time for a slow connection")
+                    .font(.callout).foregroundStyle(Theme.muted).lineLimit(1).padding(.leading, 6)
+            }
+            controlRow("Clicks") {
+                OptionPills(options: ClickSpeed.allCases, selection: $e.clickSpeed) { $0.rawValue }
+                Text(e.clickSpeed == .instant ? "Jumps and taps at once" : e.clickSpeed == .quick ? "Jumps and taps in ~35 ms" : "Original speed (~130 ms a tap)")
+                    .font(.callout).foregroundStyle(Theme.muted).lineLimit(1).padding(.leading, 6)
+            }
+            controlRow("Autoclick songs") {
+                OptionPills(options: [false, true], selection: $e.autoAddSongs) { $0 ? "On" : "Off" }
+                Text(e.autoAddSongs ? "Adds several checked songs to a quest in one burst" : "One song per look at the list")
                     .font(.callout).foregroundStyle(Theme.muted).lineLimit(1).padding(.leading, 6)
             }
             controlRow("Trader+") {
                 OptionPills(options: [false, true], selection: $e.traderPlus) { $0 ? "On" : "Off" }
                 if e.traderPlus {
                     Text("Re-roll until Trade with").foregroundStyle(Theme.muted).padding(.leading, 8)
-                    OptionPills(options: [3, 4, 5, 8, 10], selection: $e.tradeMaxPeople) { "\($0)" }
+                    OptionPills(options: Array(Set([3, 4, 5, 8, 10, e.tradeMaxPeople])).sorted(), selection: $e.tradeMaxPeople) { "\($0)" }
+                }
+            }
+            if e.traderPlus {
+                controlRow("Finish first") {
+                    OptionPills(options: [false, true], selection: $e.traderFinishFirst) { $0 ? "On" : "Off" }
+                    Text(e.traderFinishFirst ? "Merges quests you have the songs for, re-rolls the rest" : "Re-rolls every quest straight away")
+                        .font(.callout).foregroundStyle(Theme.muted).lineLimit(1).padding(.leading, 6)
                 }
             }
             Rectangle().fill(Theme.hairline).frame(height: 1)
@@ -4730,6 +8922,7 @@ struct ContentView: View {
                 Label(e.readyQuestsSeen == 0 ? "No quests ready" : "\(e.readyQuestsSeen) ready to claim", systemImage: "checkmark.circle")
                 if e.rememberedQuests > 0 { Label("\(e.rememberedQuests) quests remembered", systemImage: "brain") }
                 Label(e.shinySongs.isEmpty ? "No shinies seen" : "\(e.shinySongs.count) shinies protected", systemImage: "sparkles")
+                if !e.tapFixes.isEmpty { Label("\(e.tapFixes.count) tap fix\(e.tapFixes.count == 1 ? "" : "es") learned", systemImage: "brain.head.profile") }
                 if e.popupsHandled > 0 { Label("\(e.popupsHandled) error popup\(e.popupsHandled == 1 ? "" : "s") handled", systemImage: "exclamationmark.bubble") }
                 if let ev = e.eventBanner { Label(ev, systemImage: "calendar") }
             }
@@ -4746,6 +8939,53 @@ struct ContentView: View {
         .surface()
     }
 
+    /// Drops-only quick controls: when the run ends, price limit, coin reserve and time limit.
+    @ViewBuilder var dropControls: some View {
+        controlRow("Stop") {
+            OptionPills(options: DropStop.allCases, selection: $e.dropStop) { $0.short }
+        }
+        if e.dropStop != .never {
+            controlRow(e.dropStop == .cooldown ? "Pulls left" : "Pulls") {
+                OptionPills(options: Array(Set([10, 25, 50, 100, 250] + (e.maxDrops > 0 ? [e.maxDrops] : []))).sorted(), selection: $e.maxDrops) { "\($0)" }
+                Stepper("Pulls", value: $e.maxDrops, in: 1...10_000).labelsHidden()
+                Text(dropStopNote).font(.callout).foregroundStyle(Theme.muted).lineLimit(1).padding(.leading, 6)
+            }
+        }
+        controlRow("Price limit") {
+            OptionPills(options: Array(Set([100, 250, 500, 1_000, 2_500, e.maxCost])).sorted(), selection: $e.maxCost) { fmt($0) }
+            Text("coins a drop").font(.callout).foregroundStyle(Theme.muted).padding(.leading, 6)
+        }
+        controlRow("Keep coins") {
+            OptionPills(options: Array(Set([0, 1_000, 5_000, 10_000, 25_000, e.keepCoins])).sorted(), selection: $e.keepCoins) { $0 == 0 ? "Off" : fmt($0) }
+            Text(e.keepCoins == 0 ? "Can spend down to 0" : "Stops before going below this").font(.callout).foregroundStyle(Theme.muted).lineLimit(1).padding(.leading, 6)
+        }
+        controlRow("Time limit") {
+            OptionPills(options: Array(Set([0, 15, 30, 60, 120, e.dropMinutes])).sorted(), selection: $e.dropMinutes) { $0 == 0 ? "Off" : $0 >= 60 && $0 % 60 == 0 ? "\($0 / 60) h" : "\($0) min" }
+        }
+    }
+
+    var dropControlsCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Controls").font(Theme.heading).foregroundStyle(Theme.ink)
+            dropControls
+            controlRow("Patience") {
+                OptionPills(options: Speed.allCases, selection: $e.speed) { $0.rawValue }
+            }
+            controlRow("Clicks") {
+                OptionPills(options: ClickSpeed.allCases, selection: $e.clickSpeed) { $0.rawValue }
+            }
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .surface()
+    }
+
+    var dropStopNote: String {
+        if e.dropStop == .pulls { return e.running ? "\(e.dropsThisRun) of \(e.maxDrops) pulled" : "Stops after \(e.maxDrops) pulls" }
+        if let c = e.gameCooldown, c > 0 { return "Filled in from the hourglass: \(c) left" }
+        return e.gameCooldown == nil ? "Filled in from the hourglass once Drops starts" : "No cooldown running right now"
+    }
+
     func controlRow<C: View>(_ label: String, @ViewBuilder _ content: () -> C) -> some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 10) {
@@ -4755,12 +8995,56 @@ struct ContentView: View {
             }
             VStack(alignment: .leading, spacing: 6) {
                 Text(label).foregroundStyle(Theme.muted).lineLimit(1)
-                ScrollView(.horizontal, showsIndicators: false) { HStack(spacing: 10) { content() } }
+                FlowLayout(spacing: 8) { content() }
             }
         }
     }
 
     // MARK: activity ribbon — the one bold element: every action as a tick on a 15-minute timeline
+
+    /// What the last run did, shown while stopped.
+    func lastRunCard(_ r: RunSummary) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Last run").font(Theme.heading).foregroundStyle(Theme.ink)
+                Text("\(r.mode) · \(r.start.formatted(date: .abbreviated, time: .shortened)) · \(r.durationText)")
+                    .font(.callout).foregroundStyle(Theme.muted).lineLimit(1)
+                Spacer()
+                if r.perHour > 0 { Text("\(fmt(r.perHour)) quests/hour").font(.callout.monospacedDigit()).foregroundStyle(Theme.muted) }
+            }
+            if r.parts.isEmpty {
+                Text("Nothing was done in that run.").font(.callout).foregroundStyle(Theme.muted)
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 22) { ForEach(r.parts, id: \.0) { runStat($0.1, $0.0) } }
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), alignment: .leading)], alignment: .leading, spacing: 10) {
+                        ForEach(r.parts, id: \.0) { runStat($0.1, $0.0) }
+                    }
+                }
+            }
+            HStack(spacing: 10) {
+                Text(r.why).font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
+                Spacer()
+                if let h = r.health, let t = r.healthText {
+                    HStack(spacing: 5) {
+                        Circle().fill(h >= 85 ? Theme.accent : h >= 60 ? Theme.pause : Theme.stop).frame(width: 7, height: 7)
+                        Text(t).font(.caption.weight(.semibold)).foregroundStyle(Theme.muted).lineLimit(1)
+                    }
+                    .help("100 is a clean run. Misreads, unknown screens, refused taps and recoveries lower it, per hour of running.")
+                }
+            }
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .surface()
+    }
+
+    func runStat(_ n: Int, _ label: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(fmt(n)).font(Theme.display(22)).foregroundStyle(Theme.ink).monospacedDigit()
+            Text(label).font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
+        }
+    }
 
     var ribbon: some View {
         TimelineView(.periodic(from: .now, by: 3)) { ctx in
@@ -4815,7 +9099,7 @@ struct ContentView: View {
                 .contentTransition(.numericText()).animation(.spring, value: e.lifeQuests)
                 .padding(.top, 6)
             Text(rateText).font(.callout).foregroundStyle(Theme.muted).padding(.bottom, 8)
-            row("Quests per hour", e.questsPerHour.map(fmt) ?? "Starts after the first quest", nil)
+            row("Quests per hour", e.questsPerHour.map(fmt) ?? "–", e.questsPerHour == nil && e.running ? "after the first quest" : nil)
             row("Songs merged", fmt(e.lifeMerged), e.songsMerged > 0 ? "+\(e.songsMerged)" : nil)
             row("Trades", fmt(e.lifeTrades), e.tradesDone > 0 ? "+\(e.tradesDone)" : nil)
             row("Offers posted", fmt(e.lifeOffers), e.offersPosted > 0 ? "+\(e.offersPosted)" : nil)
@@ -4863,9 +9147,10 @@ struct ContentView: View {
             HStack(alignment: .firstTextBaseline) {
                 Text(label).foregroundStyle(Theme.ink).lineLimit(1).minimumScaleFactor(0.85)
                 Spacer(minLength: 8)
-                if let extra { Text(extra).font(.callout.monospacedDigit()).foregroundStyle(Theme.accent).lineLimit(1) }
+                if let extra { Text(extra).font(.callout.monospacedDigit()).foregroundStyle(Theme.accent).lineLimit(1).fixedSize() }
                 Text(value).font(Theme.figure).monospacedDigit().foregroundStyle(Theme.ink)
-                    .frame(minWidth: 56, alignment: .trailing)
+                    .lineLimit(1).minimumScaleFactor(0.6)
+                    .frame(minWidth: 56, alignment: .trailing).layoutPriority(1)
             }
             .padding(.vertical, 7)
             if !last { Rectangle().fill(Theme.hairline).frame(height: 1) }
@@ -4939,7 +9224,7 @@ struct ContentView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(alignment: .top, spacing: 12) {
                         ForEach(e.rewardShots.prefix(20)) { shot in
-                            RewardThumb(shot: shot, color: e.color(rarity: shot.rarity), size: 84) { e.deleteReward(shot) }
+                            RewardThumb(shot: shot, color: e.color(rarity: shot.rarity), size: 96) { e.deleteReward(shot) }
                         }
                     }
                 }
@@ -4999,13 +9284,9 @@ struct ContentView: View {
                 OptionPills(options: LogFilter.allCases, selection: $logFilter) { $0.rawValue }
                     .padding(4).glassEffect(.regular, in: Capsule())
                 Spacer()
-                Button("Log file") { NSWorkspace.shared.open(Debug.logURL) }
-                    .buttonStyle(PillButtonStyle(fill: Color.white.opacity(0.1), ink: Theme.ink))
-                Button("Snapshots") { NSWorkspace.shared.open(Debug.folder) }
-                    .buttonStyle(PillButtonStyle(fill: Color.white.opacity(0.1), ink: Theme.ink))
-                    .help("Screens the bot saved when something went wrong")
-                Button("Clear") { e.log.removeAll() }
-                    .buttonStyle(PillButtonStyle(fill: Color.white.opacity(0.1), ink: Theme.ink))
+                RoundIconButton(icon: "doc.text", label: "Open the log file") { NSWorkspace.shared.open(Debug.logURL) }
+                RoundIconButton(icon: "photo.on.rectangle", label: "Snapshots: screens the bot saved when something went wrong") { NSWorkspace.shared.open(Debug.folder) }
+                RoundIconButton(icon: "trash", label: "Clear the activity list") { e.log.removeAll() }
             }
             let lines = e.log.filter(matches)
             Group {
@@ -5083,6 +9364,19 @@ struct ContentView: View {
     var collection: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                HistoryCard(e: e)
+                ArtistMetersCard()
+                // Side by side when there's room, stacked on a narrow window.
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .top, spacing: 16) {
+                        RecentRunsCard(runs: e.runs).frame(minWidth: 320)
+                        ValuableSongsCard(e: e).frame(minWidth: 320)
+                    }
+                    VStack(spacing: 16) {
+                        RecentRunsCard(runs: e.runs)
+                        ValuableSongsCard(e: e)
+                    }
+                }
                 economicsCard
                 HStack(alignment: .top, spacing: 16) {
                     breakdown("Rarity", e.cats.rarities.map(\.name), e.rarityCounts, icon: "diamond.fill") { e.color(rarity: $0) }
@@ -5100,7 +9394,7 @@ struct ContentView: View {
     }
 
     var economicsCard: some View {
-        Card(title: "Coin economics", icon: "chart.bar.xaxis", tint: .yellow) {
+        Card(title: "Coin economics", icon: "coin", tint: .yellow) {
             if e.economics.isEmpty {
                 Text("Fills in as the bot pulls. Shows what each rarity costs and sells for, so you can see which drops lose coins.")
                     .font(.caption).subtle()
@@ -5185,6 +9479,28 @@ struct ContentView: View {
                 } header: { Text("Keyboard shortcuts") }
             }
             if show("game window read from soundmap iphone mirroring drops check every seconds live screen feed background click mouse", .advanced) {
+                Section("Updates") {
+                    Toggle("Check GitHub for new versions", isOn: $e.checkUpdates)
+                    HStack {
+                        Text(e.updateStatus.isEmpty ? "You have version \(Engine.appVersion)." : e.updateStatus).font(.callout).subtle()
+                        Spacer()
+                        if let u = e.updateAvailable { Button("Download \(u.version)") { NSWorkspace.shared.open(u.url) } }
+                        Button("Check now") { Task { await e.checkForUpdate(manual: true) } }
+                    }
+                }
+                Section("Menu bar") {
+                    Toggle("Show Soundmap Stat Tools in the menu bar", isOn: $e.menuBarIcon)
+                    Text("Start, pause and stop from the menu bar, and see what the bot is doing, without opening this window.").font(.caption).subtle()
+                }
+                Section("Learned tap positions") {
+                    HStack {
+                        Text(e.tapFixes.isEmpty ? "Nothing learned yet. When a button doesn't respond, the bot tries a little higher or lower and remembers what worked."
+                             : "Learned for: " + e.tapFixes.keys.sorted().joined(separator: ", "))
+                            .font(.callout).subtle()
+                        Spacer()
+                        Button("Forget") { e.tapFixes = [:] }.disabled(e.tapFixes.isEmpty)
+                    }
+                }
                 Section("Game window") {
                     Picker("Read from", selection: $e.targetApp) {
                         Text("Soundmap (Mac app)").tag("Soundmap")
@@ -5192,10 +9508,14 @@ struct ContentView: View {
                     }.disabled(e.running)
                     DecimalStepper(label: "Check for new drops every", value: $e.interval, range: 0.1...10, step: 0.1, suffix: "s", tint: .teal)
                     Toggle("Live screen feed", isOn: $e.liveFeed)
+                    Toggle("Share the mouse with me", isOn: $e.shareMouse)
+                    Text("So you can use your Mac while the bot runs: it waits until you stop moving the mouse or typing for a moment, taps, then puts your pointer back and returns you to your app.")
+                        .font(.caption).subtle()
                     Toggle("Background clicks (experimental)", isOn: $e.backgroundClicks)
-                    if e.backgroundClicks {
-                        Text("Falls back to normal clicks if ignored.").font(.caption).subtle()
-                    }
+                    Text(e.backgroundClicks
+                         ? "Taps go straight to iPhone Mirroring while it stays behind your other windows: your pointer doesn't move and your app stays in front. Scrolls and swipes can't be sent that way, so they still use the mouse (after waiting for you to pause, with “Share the mouse”). The bot holds taps while you're typing, and switches to normal clicks if the game ignores them."
+                         : "Taps go straight to iPhone Mirroring in the background, so most of the bot's work never touches your pointer. Scrolls and swipes still use the mouse.")
+                        .font(.caption).subtle()
                 }
             }
             if show("what to open drops rarities genres pay unreadable lose coins loss", .drops) {
@@ -5225,12 +9545,51 @@ struct ContentView: View {
                     Text("Based on your pull history (5+ pulls per rarity).").font(.caption).subtle()
                 }
             }
+            if show("schedule start stop automatically hour time after quests", .quests) {
+                Section("Schedule") {
+                    NumStepper(label: "Stop after", value: $e.stopAfterQuests, range: 0...5000, step: 10, suffix: "quests", zeroText: "Never")
+                    HStack {
+                        Toggle("Start automatically at", isOn: $e.startAtOn)
+                        Spacer()
+                        Picker("", selection: $e.startAtHour) { ForEach(0..<24, id: \.self) { Text(e.hourText($0)).tag($0) } }
+                            .labelsHidden().frame(width: 110).disabled(!e.startAtOn)
+                    }
+                    HStack {
+                        Toggle("Stop at", isOn: $e.stopAtOn)
+                        Spacer()
+                        Picker("", selection: $e.stopAtHour) { ForEach(0..<24, id: \.self) { Text(e.hourText($0)).tag($0) } }
+                            .labelsHidden().frame(width: 110).disabled(!e.stopAtOn)
+                    }
+                    Picker("Start in", selection: $e.scheduleMode) {
+                        Text("The mode chosen on the Dashboard").tag("dashboard")
+                        Text("Quests").tag("quests")
+                        Text("Drops (spends coins)").tag("drops")
+                    }
+                    .disabled(!e.startAtOn)
+                    Picker("During Double XP", selection: $e.doubleXPSwitch) {
+                        Text("Keep the current mode").tag("keep")
+                        Text("Switch to Quests").tag("quests")
+                        Text("Switch to Drops (spends coins)").tag("drops")
+                    }
+                    Text("Starting needs this app open (it can be in the menu bar) and Soundmap on screen. During Double XP the bot can switch modes while the event runs and switch back when it ends — only while it's running.").font(.caption).subtle()
+                }
+            }
             if show("quests re-check skipped minutes merge reward sell tier trader+ re-roll reroll people username inbox offers", .quests) {
                 Section("Quests") {
-                    NumStepper(label: "Re-check skipped quests after", value: $e.questRetryMin, range: 1...240, suffix: "min", tint: .green)
+                    NumStepper(label: "Re-check skipped quests after", value: $e.questRetryMin, range: 0...240, suffix: "min", zeroText: "Constant", tint: .green)
+                    Text("Constant: as soon as the bot reaches the bottom of the quest list it starts again from the top, trying each quest once per pass. Quests that need songs you don't have are re-tried when a new song arrives.").font(.caption).subtle()
                     Text("Claims finished quests first, then completes merge quests. Radiant Artist and Weekly Shiny quests are skipped.")
                         .font(.caption).subtle()
                     Toggle("Sell 2 songs when an artist's catalog is complete", isOn: $e.sellFromCollection)
+                    Toggle("Then sell that artist's quest rewards with “Sell for”", isOn: $e.sellFullCatalogRewards)
+                    Toggle("If they have no Common/Uncommon to spare, sell plain Rares", isOn: $e.sellRaresFromCollection)
+                        .disabled(!e.sellFromCollection)
+                    if e.sellRaresFromCollection {
+                        Text("Sales can't be undone. Only Rares whose chip looks plain on every check are ticked — never a shiny, a song it isn't sure about, or a rarity on your keep list.")
+                            .font(.caption).foregroundStyle(.orange)
+                    }
+                    Text("Only Common, Uncommon and Rare rewards. Never a shiny, an Epic or another kept rarity, or a song it isn't sure about. Artists marked complete: \(e.fullCatalog.count) · remembered as full or 2 songs from full: \(ArtistBook.shared.nearFullCount).")
+                        .font(.caption).subtle()
                     if !e.completeArtists.isEmpty {
                         HStack {
                             Text("Artists with full catalogs (skipped): \(e.completeArtists.count)")
@@ -5246,6 +9605,8 @@ struct ContentView: View {
                         NumStepper(label: "Re-roll until “Trade with” ≤", value: $e.tradeMaxPeople, range: 1...50, suffix: "people", tint: .purple)
                         NumStepper(label: "Max re-rolls per quest", value: $e.maxRerolls, range: 1...200, step: 5, tint: .purple)
                         Toggle("Only keep trades open to any username", isOn: $e.tradeAnyName)
+                        Toggle("Finish merge quests I have the songs for before re-rolling", isOn: $e.traderFinishFirst)
+                        Text("Completes quests like “Merge 6 Hip-Hop songs” when you own enough matching songs, so the artist moves on toward a “Trade with” quest. A quest you can't finish is re-rolled on the next visit.").font(.caption).subtle()
                         Text("Re-rolls every quest, Acquire quests included, until it becomes Trade with your chosen number of people or fewer. Trades that need usernames starting with a certain letter are re-rolled too unless you turn that off. Requires Trader+.").font(.caption).subtle()
                     }
                 }
@@ -5307,11 +9668,22 @@ struct ContentView: View {
                     .disabled(!e.notifyOn)
                 }
             }
-            if show("spending budget skip drops costing stop after pulls coins", .drops) {
+            if show("phone ntfy push iphone alerts topic notifications away", .alerts) {
+                Section("Phone alerts") {
+                    PhoneAlertSettings(e: e)
+                }
+            }
+            if show("spending budget skip drops costing stop after pulls coins cooldown ends keep reserve time limit", .drops) {
                 Section("Spending (Drops)") {
                     NumStepper(label: "Skip drops costing more than", value: $e.maxCost, range: 0...100_000, step: 10, suffix: "coins", tint: .yellow)
                     NumStepper(label: "Session budget", value: $e.budget, range: 0...10_000_000, step: 500, suffix: "coins", zeroText: "no limit", tint: .yellow)
-                    NumStepper(label: "Stop after", value: $e.maxDrops, range: 0...10_000, step: 10, suffix: "pulls", zeroText: "no limit", tint: .yellow)
+                    Picker("End the run", selection: $e.dropStop) { ForEach(DropStop.allCases) { Text($0.rawValue).tag($0) } }
+                    if e.dropStop != .never {
+                        NumStepper(label: e.dropStop == .cooldown ? "Pulls left (filled in from the hourglass)" : "Stop after", value: $e.maxDrops,
+                                   range: 1...10_000, step: 5, suffix: "pulls", tint: .yellow)
+                    }
+                    NumStepper(label: "Keep at least", value: $e.keepCoins, range: 0...10_000_000, step: 500, suffix: "coins", zeroText: "off", tint: .yellow)
+                    NumStepper(label: "Time limit", value: $e.dropMinutes, range: 0...1_440, step: 15, suffix: "min", zeroText: "off", tint: .yellow)
                 }
             }
             if show("selling sell worth coins cooldown duplicates never sell rarities keep", .selling) {
@@ -5341,6 +9713,25 @@ struct ContentView: View {
                         NumStepper(label: "Lyrics cooldown", value: $e.lyricCooldown, range: 0...5_000, step: 10, suffix: "songs", tint: .brown)
                     }
                 }
+            }
+            if show("self-check test screenshots regression screen reading baseline accept", .advanced) {
+                Section("Self-check") { SelfCheckView(e: e) }
+            }
+            if show("recover recovery pause refused tap resume automatically by itself", .advanced) {
+                Section("Recovery") {
+                    Toggle("Close a refused screen and carry on by itself", isOn: $e.autoRecover)
+                    Text("After a refused tap pauses the run, the bot closes the screen (a Cancel/No/X button, else the back arrow) after 12 s and resumes — at most 3 times in 10 minutes. Shop and payment screens are always left to you.")
+                        .font(.caption).subtle()
+                }
+            }
+            if SnowTheme.inSeason && show("snow theme christmas holiday lights winter festive seasonal", .advanced) {
+                Section("Snow theme") { SnowThemeSettings() }
+            }
+            if show("now playing music spotify apple background colors album art blur animated media", .advanced) {
+                Section("Now playing background") { NowPlayingSettings() }
+            }
+            if show("backup back up export restore data zip save", .advanced) {
+                Section("Backups") { BackupSettings() }
             }
             if show("stats reset session lifetime history clear", .advanced) {
                 Section("Stats") {
@@ -5372,7 +9763,7 @@ struct ContentView: View {
          "what to open drops rarities genres pay unreadable lose coins loss",
          "quests re-check skipped minutes merge reward sell tier trader+ re-roll reroll people username inbox offers",
          "trading inbox check every minutes decline unfair fair offers market post rarities yours open offers",
-         "spending budget skip drops costing stop after pulls coins",
+         "spending budget skip drops costing stop after pulls coins cooldown ends keep reserve time limit",
          "notifications notify alerts mac stuck closed rare epic milestone quests stopped trades test",
          "selling sell worth coins cooldown duplicates never sell rarities keep",
          "cooldown hourglass epic lyrics songs counters", "stats reset session lifetime history clear",
@@ -5509,7 +9900,7 @@ let soundmapGuide: [GuideSection] = [
         ("Exclusive", "Grey chip with a gold diamond. Never touched."),
         ("Unsure", "If a rarity can't be read, or a shiny glow is borderline, the bot does nothing with that song."),
     ]),
-    GuideSection(title: "Selling", icon: "dollarsign.circle.fill", color: .yellow, items: [
+    GuideSection(title: "Selling", icon: "coin", color: .yellow, items: [
         ("Quest rewards", "Always collected and kept. The bot never sells a song it got from a quest."),
         ("Full catalog", "“Error — No track found” means you own the artist's whole catalog. The bot opens the artist page → Your Collection → ⚙ → Select to sell, ticks 2 Commons/Uncommons, sells them and claims again."),
         ("Never sold", "Epic, Radiant, Moment, Lyrics and Exclusive (editable), and every shiny (a chip with a glow around it)."),
@@ -5647,6 +10038,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     func applicationDidFinishLaunching(_ notification: Notification) {
         UNUserNotificationCenter.current().delegate = self
         if Store.bool("notifyOn", true) { Notify.requestPermission() }
+        Backup.autoIfUpdated()
     }
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                 withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
@@ -5656,10 +10048,140 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
 struct SoundMapToolsApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
+    // The App must not observe the Engine: every change would rebuild the scenes, and MenuBarExtra writes its
+    // isInserted binding back while rebuilding, which published again — an endless loop that froze the window.
+    @AppStorage("menuBarIcon") var menuBarIcon = true
     var body: some Scene {
         Window("Soundmap Stat Tools", id: "main") { ContentView() }
             .defaultSize(width: 1040, height: 760)
             .windowResizability(.contentMinSize)
+        MenuBarExtra(isInserted: $menuBarIcon) {
+            MenuBarMenu(e: Engine.shared)
+        } label: {
+            MenuBarLabel(e: Engine.shared)
+        }
+    }
+}
+
+struct MenuBarLabel: View {
+    @ObservedObject var e: Engine
+    var body: some View {
+        Image(systemName: e.paused ? "pause.circle.fill" : e.running ? "play.circle.fill" : "music.note.list")
+    }
+}
+
+/// The menu bar menu: status, start / pause / stop, and a way back to the window.
+struct MenuBarMenu: View {
+    @ObservedObject var e: Engine
+    @Environment(\.openWindow) var openWindow
+    var body: some View {
+        Text(e.paused ? "Paused" : e.running ? e.phaseText : "Stopped — \(e.mode.rawValue) mode")
+        if e.running { Text("\(e.questsDone) quests this run") }
+        Divider()
+        Button(e.running ? "Stop" : "Start \(e.mode.rawValue)") { e.toggle() }
+        if e.running { Button(e.paused ? "Resume" : "Pause") { e.togglePause() } }
+        if let u = e.updateAvailable {
+            Divider()
+            Button("Download version \(u.version)…") { NSWorkspace.shared.open(u.url) }
+        }
+        Divider()
+        Button("Open Soundmap Stat Tools") { openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) }
+        Button("Quit") { NSApp.terminate(nil) }.keyboardShortcut("q")
+    }
+}
+
+// MARK: - History, runs and valuable songs (Collection page)
+
+struct HistoryCard: View {
+    @ObservedObject var e: Engine
+    @State private var metric = 0
+    var body: some View {
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: Date())
+        let points: [(day: Date, value: Int)] = (0..<14).reversed().compactMap { back in
+            guard let d = cal.date(byAdding: .day, value: -back, to: today) else { return nil }
+            return (d, e.days[DayStats.key(d)]?.value(metric) ?? 0)
+        }
+        let total = points.reduce(0) { $0 + $1.value }
+        return Card(title: "History", icon: "chart.bar.fill", tint: .green) {
+            HStack {
+                Picker("", selection: $metric) {
+                    ForEach(DayStats.metrics.indices, id: \.self) { Text(DayStats.metrics[$0]).tag($0) }
+                }
+                .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 520)
+                Spacer()
+                Text("\(fmt(total)) in 14 days").font(.callout.monospacedDigit()).subtle()
+            }
+            if total == 0 {
+                Text("Fills in day by day while the bot runs.").font(.caption).subtle()
+                    .frame(maxWidth: .infinity, minHeight: 120)
+            } else {
+                Chart(points, id: \.day) { p in
+                    BarMark(x: .value("Day", p.day, unit: .day), y: .value(DayStats.metrics[metric], p.value))
+                        .foregroundStyle(Theme.accent.gradient)
+                        .cornerRadius(4)
+                }
+                .chartXAxis { AxisMarks(values: .stride(by: .day, count: 2)) { _ in AxisValueLabel(format: .dateTime.day().month(.abbreviated)) } }
+                .frame(height: 160)
+            }
+        }
+    }
+}
+
+struct RecentRunsCard: View {
+    let runs: [RunSummary]
+    var body: some View {
+        Card(title: "Recent runs", icon: "clock.arrow.circlepath", tint: .blue) {
+            if runs.isEmpty {
+                Text("Each run is summed up here when it stops.").font(.caption).subtle()
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(runs.suffix(8).reversed()) { r in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(r.start.formatted(date: .abbreviated, time: .shortened)) · \(r.mode)").font(.callout.weight(.semibold))
+                            Text(r.line).font(.caption).subtle().lineLimit(2)
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+}
+
+struct ValuableSongsCard: View {
+    @ObservedObject var e: Engine
+    var body: some View {
+        let special = e.history.filter { e.isKept($0.rarity) }.suffix(12).reversed()
+        Card(title: "Shinies and rare songs", icon: "sparkles", tint: .yellow) {
+            if e.shinySongs.isEmpty && special.isEmpty {
+                Text("Shinies and Epic, Lyrics, Radiant, Moment and Exclusive songs you receive are listed here. The bot never trades, merges, posts or sells them.").font(.caption).subtle()
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(e.shinySongs.map { e.shinyDisplayName($0) }.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }, id: \.self) { t in
+                        Label { Text(t) } icon: { Image(systemName: "sparkles").foregroundStyle(.yellow) }.font(.callout).lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    ForEach(Array(special.enumerated()), id: \.offset) { _, p in
+                        HStack(spacing: 6) {
+                            Circle().fill(e.color(rarity: p.rarity)).frame(width: 7, height: 7)
+                            Text("\(p.title) — \(p.artist)").font(.callout).lineLimit(1)
+                            Spacer(minLength: 4)
+                            Text(p.rarity).font(.caption).subtle()
+                        }
+                    }
+                    if !e.shinySongs.isEmpty {
+                        HStack {
+                            Text("Shinies are remembered by title, between runs.").font(.caption2).subtle()
+                            Spacer()
+                            Button("Forget shinies") { e.shinySongs = []; e.shinyNames = [:] }.controlSize(.small)
+                                .help("Clears the remembered list. Shinies are still recognised by their glow.")
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 }
 
@@ -5687,6 +10209,217 @@ if let i = args.firstIndex(of: "--card-art"), i + 1 < args.count {
         guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
               let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { continue }
         print(String(format: "art detail %5.1f  %@", cardArtDetail(img), (path as NSString).lastPathComponent))
+    }
+    exit(0)
+}
+if let i = args.firstIndex(of: "--guard"), i + 1 < args.count {
+    // For checking the spend guard: every text on the given screenshots that it would refuse to tap, and why.
+    for path in args[(i + 1)...] {
+        guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+              let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { continue }
+        let hits = (try? recognizeText(in: img)) ?? []
+        for h in hits where h.box.midY > 0.065 && h.box.midY < 0.9 {
+            if let why = SpendGuard.blockReason(tap: h, hits: hits, image: img, allowCoins: false) {
+                print("\((path as NSString).lastPathComponent)\t\(h.text)\t\(why)")
+            }
+        }
+    }
+    exit(0)
+}
+if let i = args.firstIndex(of: "--event"), i + 1 < args.count {
+    // For checking event screens: how each screenshot is read, and what spend guard says about its button.
+    for path in args[(i + 1)...] {
+        guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+              let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { continue }
+        let hits = (try? recognizeText(in: img)) ?? []
+        guard let ev = EventScreen.read(hits) else { print("\((path as NSString).lastPathComponent)\tnot an event screen"); continue }
+        let guardSays = ev.button.flatMap { SpendGuard.blockReason(tap: $0, hits: hits, image: img, allowCoins: false) } ?? "ok"
+        print("\((path as NSString).lastPathComponent)\t\(ev.event)\t\(ev.page)\tbutton: \(ev.button?.text ?? "-")\tguard: \(guardSays)")
+    }
+    exit(0)
+}
+if let i = args.firstIndex(of: "--xp-read"), i + 1 < args.count {
+    // For checking the Level & Rank screenshot reader.
+    for path in args[(i + 1)...] {
+        guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+              let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { continue }
+        if let s = XPTracker.read(img) {
+            print("\((path as NSString).lastPathComponent)\tlevel \(s.level)\tto go \(s.xpToLevel)\tbar \(String(format: "%.3f", s.progress))\tlevel size \(s.levelSize.map(String.init) ?? "-")")
+        } else { print("\((path as NSString).lastPathComponent)\tnot a Level & Rank screen") }
+    }
+    exit(0)
+}
+if let i = args.firstIndex(of: "--bg-test") {
+    // --bg-test pid window x y wx wy (tap|down|up): one background tap or scroll, using the bot's own code.
+    let a = Array(args[(i + 1)...])
+    let t = BackgroundInput.Target(pid: pid_t(a[0])!, window: UInt32(a[1])!, origin: CGPoint(x: Double(a[4])!, y: Double(a[5])!))
+    let p = CGPoint(x: Double(a[2])!, y: Double(a[3])!)
+    print("available:", BackgroundInput.available)
+    Task { @MainActor in
+        switch a[6] {
+        case "tap": await BackgroundInput.click(t, at: p, hold: 25)
+        default: print("only tap is supported")
+        }
+        usleep(100_000); print("signed:", BackgroundInput.signedCount); exit(0)
+    }
+    dispatchMain()
+}
+if args.contains("--now-playing") {
+    // Prints what each source reads and the colours the background would use.
+    for src in MusicSource.allCases {
+        guard let r = NowPlayingWatcher.read(src, skipArtFor: "") else { print("\(src.rawValue): nothing playing"); continue }
+        var img = r.art
+        var u = r.artURL
+        if img == nil && u == nil {
+            var c = URLComponents(string: "https://itunes.apple.com/search")!
+            c.queryItems = [.init(name: "term", value: "\(r.title) \(r.artist)"), .init(name: "media", value: "music"), .init(name: "entity", value: "song"), .init(name: "limit", value: "1")]
+            if let d = try? Data(contentsOf: c.url!), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+               let s = (o["results"] as? [[String: Any]])?.first?["artworkUrl100"] as? String { u = URL(string: s.replacingOccurrences(of: "100x100bb", with: "600x600bb")) }
+        }
+        if img == nil, let u, let d = try? Data(contentsOf: u) { img = NSImage(data: d)?.cgImage(forProposedRect: nil, context: nil, hints: nil) }
+        let cols = img.map { ArtColors.extract($0).map { c -> String in
+            let n = NSColor(c).usingColorSpace(.sRGB)!
+            return String(format: "#%02X%02X%02X", Int(n.redComponent * 255), Int(n.greenComponent * 255), Int(n.blueComponent * 255)) } } ?? []
+        print("\(src.rawValue): \(r.playing ? "playing" : "paused") \(r.title) — \(r.artist) · art \(img == nil ? "none" : "\(img!.width)px") · colours \(cols.joined(separator: " "))")
+    }
+    exit(0)
+}
+if args.contains("--selfcheck") {
+    // Re-reads the saved screenshots and compares with the accepted results. --accept saves this run as the new baseline.
+    let extra = args.drop { $0 != "--selfcheck" }.dropFirst().filter { !$0.hasPrefix("--") }.map { URL(fileURLWithPath: $0) }
+    SelfCheck.collect(extra: extra)
+    let cats = Categories.load()
+    let results = SelfCheck.run(cats: cats, openLabel: Store.str("openLabel", "Open for"), collectLabel: Store.str("collectLabel", "Collect"))
+    let changed = results.filter(\.changed), fresh = results.filter(\.isNew)
+    for r in changed { print("CHANGED \(r.file)\n  before: \(r.before!.replacingOccurrences(of: "\n", with: " ‖ "))\n  now:    \(r.now.replacingOccurrences(of: "\n", with: " ‖ "))") }
+    print("Self-check: \(results.count) screenshots · \(changed.count) changed · \(fresh.count) new")
+    if args.contains("--accept") || (changed.isEmpty && !fresh.isEmpty) { SelfCheck.accept(results) }
+    exit(changed.isEmpty ? 0 : 3)
+}
+if let i = args.firstIndex(of: "--double-xp"), i + 1 < args.count {
+    // For checking Double XP detection on screenshots.
+    for path in args[(i + 1)...] {
+        guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+              let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { continue }
+        for fast in [false, true] {
+            let hits = (try? recognizeText(in: img, fast: fast)) ?? []
+            let popup = hits.contains { $0.low.contains("double xp event") || $0.low.contains("double amount the xp") || $0.low.contains("base level xp") }
+                && hits.contains { $0.low.hasPrefix("got it") }
+            let b = XPTracker.doubleXPBanner(hits)
+            let banner = b.map { $0.map { "banner, \(Int($0)) s left" } ?? "banner, no time" } ?? "no banner"
+            print("\((path as NSString).lastPathComponent)\t\(fast ? "fast" : "accurate")\t\(banner)\t\(popup ? "info popup → Got it" : "")")
+        }
+    }
+    exit(0)
+}
+if let i = args.firstIndex(of: "--xp-import"), i + 1 < args.count {
+    // Starts XP tracking from a Level & Rank screenshot (same as uploading it in the app).
+    guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: args[i + 1]) as CFURL, nil),
+          let img = CGImageSourceCreateImageAtIndex(src, 0, nil), let snap = XPTracker.read(img) else { print("couldn't read it"); exit(1) }
+    MainActor.assumeIsolated { XPTracker.shared.use(snap) }
+    print("level \(snap.level), \(snap.xpToLevel) to go, bar \(snap.progress)")
+    exit(0)
+}
+if let i = args.firstIndex(of: "--render-xp"), i + 1 < args.count {
+    // For checking the XP sphere and card look (uses the saved XP state; --double shows a Double XP event, and saves it).
+    if args.contains("--double") { _ = MainActor.assumeIsolated { XPTracker.shared.sawDoubleXP(left: 31004) } }
+    let img: CGImage? = MainActor.assumeIsolated {
+        let v = HStack(alignment: .top, spacing: 40) {
+            VStack(spacing: 40) { XPSphere().padding(20); XPSphereEmptyPreview() }
+            XPCard(xp: XPTracker.shared)
+        }.padding(40).background(AppBackground()).environment(\.colorScheme, .dark)
+        let r = ImageRenderer(content: v); r.scale = 2; return r.cgImage
+    }
+    if let img, let d = CGImageDestinationCreateWithURL(URL(fileURLWithPath: args[i + 1]) as CFURL, UTType.png.identifier as CFString, 1, nil) {
+        CGImageDestinationAddImage(d, img, nil); CGImageDestinationFinalize(d)
+    }
+    exit(0)
+}
+if let i = args.firstIndex(of: "--render-event"), i + 2 < args.count {
+    // For checking the event prize card's look: crops the prize from a screenshot, renders a card, then removes the crop.
+    guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: args[i + 1]) as CFURL, nil),
+          let shot = CGImageSourceCreateImageAtIndex(src, 0, nil), let pic = EventRewards.savePicture(shot) else { exit(1) }
+    let a = EventReward(id: "a", date: Date(), event: "Christmas", found: "Ornament", prize: "100 coins", amount: 100, kind: "coins", file: pic.file, tint: pic.tint)
+    var b = a; b.id = "b"; b.prize = "5 gems"; b.kind = "gems"; b.file = nil; b.tint = "#3AB0E0"
+    let v = HStack(spacing: 30) { EventRewardCard(reward: a); EventRewardCard(reward: b) }.padding(50).background(AppBackground())
+    let img: CGImage? = MainActor.assumeIsolated { let r = ImageRenderer(content: v); r.scale = 2; return r.cgImage }
+    if let img, let d = CGImageDestinationCreateWithURL(URL(fileURLWithPath: args[i + 2]) as CFURL, UTType.png.identifier as CFString, 1, nil) {
+        CGImageDestinationAddImage(d, img, nil); CGImageDestinationFinalize(d)
+    }
+    if let u = a.url { try? FileManager.default.removeItem(at: u) }
+    exit(0)
+}
+if let i = args.firstIndex(of: "--render-week"), i + 1 < args.count {
+    // Renders the "Your week" card from the saved stats to a PNG (read only; used for promo images).
+    let img: CGImage? = MainActor.assumeIsolated {
+        let v = WeekRecapCard(r: WeekRecap.make(Engine.shared)).frame(width: 900).padding(28)
+            .background(Theme.base).environment(\.colorScheme, .dark)
+        let r = ImageRenderer(content: v); r.scale = 2; return r.cgImage
+    }
+    if let img, let d = CGImageDestinationCreateWithURL(URL(fileURLWithPath: args[i + 1]) as CFURL, UTType.png.identifier as CFString, 1, nil) {
+        CGImageDestinationAddImage(d, img, nil); CGImageDestinationFinalize(d)
+    }
+    exit(0)
+}
+if let i = args.firstIndex(of: "--render-showcase"), i + 1 < args.count {
+    // For checking the showcase look: renders the saved showcase cards (read only).
+    let items = Showcase.load()
+    let img: CGImage? = MainActor.assumeIsolated {
+        let v = HStack(alignment: .center, spacing: 34) {
+            ForEach(items) { it in ShowcaseCard(item: it, color: Engine.shared.color(rarity: it.rarity), width: 210) }
+        }.padding(60).background(AppBackground()).environment(\.colorScheme, .dark)
+        let r = ImageRenderer(content: v); r.scale = 1.5; return r.cgImage
+    }
+    if let img, let d = CGImageDestinationCreateWithURL(URL(fileURLWithPath: args[i + 1]) as CFURL, UTType.png.identifier as CFString, 1, nil) {
+        CGImageDestinationAddImage(d, img, nil); CGImageDestinationFinalize(d)
+    }
+    exit(0)
+}
+if let i = args.firstIndex(of: "--render-cards"), i + 2 < args.count {
+    // For checking the showcase look: renders sample cards (one plain, one shiny) from a picture to a PNG.
+    let a = ShowcaseItem(id: "a", file: args[i + 1], title: "Sample song", artist: "Sample artist", rarity: "Epic", genre: "", date: Date(), source: "Test", shiny: false, tint: "#A070FF")
+    var b = a; b.id = "b"; b.rarity = "Lyrics"; b.shiny = true; b.tint = "#FFB040"
+    let v = HStack(spacing: 40) { ShowcaseCard(item: a, color: .purple, width: 210); ShowcaseCard(item: b, color: .orange, width: 210) }
+        .padding(50).background(AppBackground())
+    let img: CGImage? = MainActor.assumeIsolated { let r = ImageRenderer(content: v); r.scale = 2; return r.cgImage }
+    if let img, let d = CGImageDestinationCreateWithURL(URL(fileURLWithPath: args[i + 2]) as CFURL, UTType.png.identifier as CFString, 1, nil) {
+        CGImageDestinationAddImage(d, img, nil); CGImageDestinationFinalize(d)
+    }
+    exit(0)
+}
+if let i = args.firstIndex(of: "--shiny-refs-eval"), i + 1 < args.count {
+    // For checking the picture memory: fingerprints every chip in the given screenshots, labels the certain ones
+    // by the ring check, then asks the picture memory about each chip with that chip left out.
+    var all: [(String, String, Int, [Float])] = []
+    for path in args[(i + 1)...] {
+        guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+              let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { continue }
+        for h in (try? recognizeText(in: img)) ?? [] where h.text.count <= 14 {
+            guard match(h.text, in: Categories.defaults.rarities) != nil, let fp = ShinyRefs.fingerprint(h, in: img) else { continue }
+            all.append(((path as NSString).lastPathComponent, h.text, chipRingVotes(h, in: img), fp))
+        }
+    }
+    var wrong = 0, sure = 0
+    for (k, c) in all.enumerated() {
+        let others = all.enumerated().filter { $0.offset != k && ($0.element.2 >= 5 || $0.element.2 == 0) }.map { ShinyRefs.Ref(v: $0.element.3, shiny: $0.element.2 >= 5) }
+        let n = ShinyRefs.nearest(c.3, in: others)
+        let says = n.shiny < n.plain * 0.8 && n.shiny < 2.2
+        if c.2 >= 5 || c.2 == 0 { sure += 1; if says != (c.2 >= 5) { wrong += 1 } }
+        print(String(format: "%@\t%@\tvotes %d\tshiny %.2f plain %.2f\t%@", c.0, c.1, c.2, n.shiny, n.plain, says ? "LOOKS SHINY" : "plain"))
+    }
+    print("certain chips: \(sure), picture memory disagreed on \(wrong)")
+    exit(0)
+}
+if let i = args.firstIndex(of: "--chips"), i + 1 < args.count {
+    // For tuning shiny detection: every rarity chip in the given screenshots, with its scores and box.
+    for path in args[(i + 1)...] {
+        guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+              let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { continue }
+        for h in (try? recognizeText(in: img)) ?? [] where h.text.count <= 14 {
+            guard let r = match(h.text, in: Categories.defaults.rarities) else { continue }
+            print(String(format: "%@\t%@\t%.3f\t%.4f\t%.4f\t%.4f\t%.4f\t%@\t%d", path, r, chipGlowScore(h, in: img),
+                         h.box.minX, h.box.minY, h.box.width, h.box.height, "\(shinyCheck(h, in: img))", chipRingVotes(h, in: img)))
+        }
     }
     exit(0)
 }
@@ -5816,7 +10549,7 @@ if let i = args.firstIndex(of: "--quest-image"), i + 1 < args.count {
     print("screen:", v.kind, isHomeScreen(v.hits) ? "| HOME SCREEN" : "", strayPage(v.hits).map { "| stray: \($0)" } ?? "",
           String(format: "| back arrow at %.3f,%.3f", backArrowPoint(v.hits).x, backArrowPoint(v.hits).y))
     if let q = v.questButton { print("  quest button at y", q.box.midY) }
-    for q in v.quests { print("  quest:", q.artist, "→", q.requirement, "[\(q.kind)]", q.moreToTier.map { "(\($0) to next tier)" } ?? "", q.ready ? "✓ READY" : "") }
+    for q in v.quests { print("  quest:", q.artist, "→", q.requirement, "[\(q.kind)]", q.moreToTier.map { "(\($0) to next tier)" } ?? "", q.ready ? "✓ READY" : "", q.claimButton.map { String(format: "→ tap Claim at %.3f,%.3f", $0.box.midX, $0.box.midY) } ?? "") }
     if args.contains("--rows-as-list"), let h = v.hits.first(where: { QuestView.isRequirement($0) }) {
         print("  green ✓ next to “\(h.text)”:", hasGreenCheck(row: h, in: img))
     }

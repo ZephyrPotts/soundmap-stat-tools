@@ -15,7 +15,7 @@
 set -e
 cd "$(dirname "$0")"
 APP="Soundmap Stat Tools.app"
-VERSION="1.0.1"
+VERSION="1.1.0"
 BUILD="$(date +%Y%m%d.%H%M)"
 WEXT="$APP/Contents/PlugIns/QuestWidget.appex"
 RELEASE=0; [[ "$1" == "--release" ]] && RELEASE=1
@@ -44,6 +44,9 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" build
 swift make_icon.swift build/AppIcon.iconset
 iconutil -c icns build/AppIcon.iconset -o "$APP/Contents/Resources/AppIcon.icns"
 
+# Pictures of shiny chips the shiny check compares new chips with
+if [[ -d ShinyReferences ]]; then cp -R ShinyReferences "$APP/Contents/Resources/ShinyReferences"; fi
+
 # Info.plist for the app and the widget (SMTAppGroup tells both where the shared stats file lives)
 plist() {   # name, display name, bundle id, executable, package type, extra keys
   cat <<EOF
@@ -69,7 +72,8 @@ swiftc -O -swift-version 5 main.swift -o "$APP/Contents/MacOS/SoundMapTools" \
   -framework SwiftUI -framework ScreenCaptureKit -framework Vision -framework WidgetKit
 plist "Soundmap Stat Tools" "Soundmap Stat Tools" "local.soundmaptools" "SoundMapTools" "APPL" \
   '  <key>CFBundleIconFile</key><string>AppIcon</string>
-  <key>NSHighResolutionCapable</key><true/>' > "$APP/Contents/Info.plist"
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSAppleEventsUsageDescription</key><string>To read the song playing in Music or Spotify for the now-playing background (only if you switch it on in Settings).</string>' > "$APP/Contents/Info.plist"
 
 if [[ -n "$APP_GROUP" ]]; then
   # Widget extension (needs a real certificate for its app group)
@@ -92,6 +96,14 @@ else
   codesign --force --sign - "$APP"
   echo "Built $PWD/$APP $VERSION ($BUILD) — signed ad hoc, no widget"
   [[ $RELEASE == 1 ]] && echo "Note: run tools/make_release_cert.sh once so updates keep their permissions."
+fi
+
+# Self-check: re-read the saved game screenshots with this build and compare with the last accepted results,
+# so a change that breaks screen reading shows up here rather than in a live run. Never stops the build.
+if [[ $RELEASE != 1 ]]; then
+  rc=0; out=$("$APP/Contents/MacOS/SoundMapTools" --selfcheck 2>&1) || rc=$?
+  echo "$out" | tail -12
+  [[ $rc == 3 ]] && echo "⚠︎ Self-check: some screens read differently with this build (above). If that's intended, accept them in Settings → Advanced → Self-check."
 fi
 
 if [[ "$1" == "--install" ]]; then
