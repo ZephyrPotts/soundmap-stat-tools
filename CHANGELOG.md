@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Safer inbox checks.** The bot taps the Inbox tab twice to make sure it opens, then refreshes by pulling the list down (starting on a spot with no button under it). It waits for offers to load: about 3 seconds after each refresh, a second refresh if nothing shows, and at least 8 seconds before deciding the inbox is empty. It only acts once the offer looks the same in two readings 1.2 seconds apart. Right before tapping Accept, Decline, Confirm or 🤝 it looks again, and taps only if it's the same offer with the same button in the same place. A list that refreshed or shifted under the tap was what caused accidental declines. It no longer scrolls down in the inbox.
+- **First-run setup guide.** On a new install, a short guide covers the two permissions (with live checkmarks), how you play (iPhone Mirroring or the Mac app), what the bot may do (trading, offers, selling and Trader+, all off unless you switch them on), and which mode to start in. Run it again from Settings → Advanced.
+- **Developer mode (password protected).** Settings → Advanced → Developer mode. Set a password the first time; only a salted hash is saved. A screen tester reads any game screenshot, including the saved event and Double XP samples, and shows every decision the bot would make without touching the game. Previews show Double XP for 2 minutes, a sample event prize card and a test alert. Previews are off-limits while the bot is running.
+- **UI polish (separate `polish.swift`, removable).** The window title shows the live status, the Dock icon shows this run's quest count, small pop-ups appear for trades, shinies, rare pulls, Double XP and level-ups, ⌘/ lists every keyboard shortcut, and pages cross-fade when you switch. Delete `polish.swift` to remove all of it; the app builds the same without it.
+
 ## 1.1.0 — learning, history and finishing quests first
 
 - **Snow theme (until January 1, 2027).** Pixel snow sits on the Dashboard's mode switch and Start button, a string of twinkling Christmas lights hangs under the header, and light snow falls behind every page except Settings. It's on by default and switches itself off at midnight on January 1, 2027. Switch it off any time in Settings → Advanced → Snow theme. With Reduce Motion on, the snow and lights stay still.

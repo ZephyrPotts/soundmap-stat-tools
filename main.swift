@@ -12,6 +12,7 @@ import WidgetKit
 import UserNotifications
 import Carbon
 import Charts
+import CryptoKit
 
 // MARK: - Categories (rarities + genres), editable as JSON
 
@@ -2003,6 +2004,375 @@ struct NowPlayingBackdrop: View {
     }
 }
 
+// MARK: - UI polish hook
+
+extension View {
+    /// Fallback for `.uiPolish`: does nothing. polish.swift has the real one (Swift picks it over this one because
+    /// this has an extra defaulted parameter), so removing polish.swift simply turns the polish off.
+    func uiPolish(e: Engine, page: String, _ fallback: Void = ()) -> some View { self }
+}
+
+// MARK: - First-run setup guide
+
+/// Opens on the first launch of a new install (and from Settings → Advanced): permissions, how you play,
+/// what the bot may do, and which mode to start in. Everything that sells, trades or spends stays off unless switched on here.
+struct SetupGuide: View {
+    @ObservedObject var e: Engine
+    var close: () -> Void
+    @State private var step = 0
+    private let steps = ["Welcome", "Permissions", "How you play", "What it may do", "Ready"]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // progress dots
+            HStack(spacing: 8) {
+                ForEach(steps.indices, id: \.self) { i in
+                    Capsule().fill(i <= step ? Theme.accent : Color.white.opacity(0.12))
+                        .frame(width: i == step ? 26 : 8, height: 8)
+                }
+            }
+            .animation(.spring(response: 0.35, dampingFraction: 0.8), value: step)
+            .padding(.top, 22)
+
+            Group {
+                switch step {
+                case 0: welcome
+                case 1: permissions
+                case 2: howYouPlay
+                case 3: whatItMayDo
+                default: ready
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .padding(.horizontal, 34).padding(.top, 22)
+            .id(step)
+
+            HStack {
+                if step > 0 { Button("Back") { step -= 1 }.buttonStyle(.borderless) }
+                Spacer()
+                Button("Skip") { finish() }.buttonStyle(.borderless).foregroundStyle(Theme.muted)
+                Button(step == steps.count - 1 ? "Finish" : "Continue") {
+                    if step == steps.count - 1 { finish() } else { step += 1 }
+                }
+                .buttonStyle(PillButtonStyle())
+                .keyboardShortcut(.defaultAction)
+            }
+            .padding(24)
+        }
+        .frame(width: 600, height: 540)
+        .background(Theme.base)
+        .environment(\.colorScheme, .dark)
+        .onReceive(Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()) { _ in
+            if step == 1 { e.refreshPermissions() }
+        }
+    }
+
+    private func finish() { Store.set(true, "setupDone"); close() }
+
+    private func title(_ t: String, _ sub: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(t).font(Theme.display(30)).foregroundStyle(Theme.ink)
+            Text(sub).font(.callout).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.bottom, 14)
+    }
+
+    private var welcome: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            title("Welcome to Soundmap Stat Tools", "It plays Soundmap's quest grind for you: merges songs, claims rewards, handles trades and opens drops, while you watch or do something else.")
+            Label("Never spends gems, diamonds or real money.", systemImage: "checkmark.shield.fill").foregroundStyle(Theme.accent)
+            Label("Never trades, merges, posts or sells shinies or rare cards.", systemImage: "sparkles").foregroundStyle(Theme.ink)
+            Label("Anything that sells, trades or spends coins starts off.", systemImage: "switch.2").foregroundStyle(Theme.ink)
+            Text("This app is unofficial and not affiliated with Soundmap. Automating a game can break its terms of service — use it at your own risk.")
+                .font(.caption).foregroundStyle(.orange).padding(.top, 8)
+        }
+    }
+
+    private func permRow(_ name: String, _ why: String, _ ok: Bool) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: ok ? "checkmark.circle.fill" : "circle").font(.title2).foregroundStyle(ok ? Theme.accent : Theme.muted)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name).font(.headline)
+                Text(why).font(.caption).foregroundStyle(Theme.muted)
+            }
+            Spacer()
+        }
+        .padding(12).background(RoundedRectangle(cornerRadius: 12).fill(Theme.panel))
+    }
+
+    private var permissions: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            title("Two permissions", "macOS asks you to allow these once. They tick themselves off here when they're on.")
+            permRow("Screen Recording", "So the bot can see the game window. It only captures that window.", e.screenOK)
+            permRow("Accessibility", "So it can tap and scroll in the game, and so Esc and ⌘9 work from any app.", e.axOK)
+            HStack {
+                Button("Open System Settings") { e.requestPermissions() }
+                if !(e.screenOK && e.axOK) {
+                    Button("Relaunch") { e.relaunch() }.buttonStyle(.borderless)
+                }
+            }
+            .padding(.top, 4)
+            if !(e.screenOK && e.axOK) {
+                Text("Turned them on but they don't tick? Press Relaunch: macOS sometimes needs the app restarted.").font(.caption).subtle()
+            }
+        }
+    }
+
+    private var howYouPlay: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            title("How do you play Soundmap?", "The bot reads whichever window you choose here. You can change it later in Settings → Advanced.")
+            ForEach([("iPhone Mirroring", "iPhone Mirroring", "The game on your iPhone, shown on the Mac (macOS 15 or later)."),
+                     ("Soundmap", "Soundmap (Mac app)", "The iPhone/iPad app running on an Apple-silicon Mac.")], id: \.0) { tag, name, sub in
+                Button { e.targetApp = tag } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: e.targetApp == tag ? "largecircle.fill.circle" : "circle").font(.title2)
+                            .foregroundStyle(e.targetApp == tag ? Theme.accent : Theme.muted)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(name).font(.headline).foregroundStyle(Theme.ink)
+                            Text(sub).font(.caption).foregroundStyle(Theme.muted)
+                        }
+                        Spacer()
+                    }
+                    .padding(12).contentShape(Rectangle())
+                    .background(RoundedRectangle(cornerRadius: 12).fill(e.targetApp == tag ? Theme.accent.opacity(0.12) : Theme.panel))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private var whatItMayDo: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            title("What may it do?", "Switch on only what you want. All of these can be changed later in Settings.")
+            choice("Accept fair trade offers in my inbox", $e.inboxOn)
+            choice("Post Common/Uncommon songs on the market", $e.listOn)
+            choice("Sell 2 songs when an artist's catalog is full", $e.sellFromCollection)
+            choice("Use Trader+ re-rolls (only if you have Super Trader Boost)", $e.traderPlus)
+            choice("Mac notifications (Epics, shinies, if it gets stuck)", $e.notifyOn)
+            Text("Shinies, Epics and other rare cards are never traded, merged, posted or sold, whatever you choose here.").font(.caption).subtle().padding(.top, 4)
+        }
+        .toggleStyle(.switch)
+    }
+
+    private func choice(_ label: String, _ on: Binding<Bool>) -> some View {
+        HStack {
+            Text(label).foregroundStyle(Theme.ink)
+            Spacer()
+            Toggle("", isOn: on).labelsHidden().toggleStyle(.switch)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var ready: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            title("You're set", "Pick a mode. Open Soundmap on the map screen, then press Start on the Dashboard.")
+            HStack(spacing: 12) {
+                ForEach(Mode.allCases, id: \.self) { m in
+                    Button { e.mode = m } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(m.rawValue).font(.headline).foregroundStyle(Theme.ink)
+                            Text(m == .quests ? "Merges quests and collects rewards. Never spends coins." : "Opens drops within a coin budget you set.")
+                                .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(14).frame(maxWidth: .infinity, minHeight: 90, alignment: .topLeading)
+                        .background(RoundedRectangle(cornerRadius: 14).fill(e.mode == m ? Theme.accent.opacity(0.14) : Theme.panel))
+                        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(e.mode == m ? Theme.accent : .clear, lineWidth: 1.5))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            Label("\(e.shortcuts[.stop]?.label ?? "The stop shortcut") stops the bot from any app. \(e.shortcuts[.pause]?.label ?? "The pause shortcut") pauses and resumes.", systemImage: "keyboard")
+                .font(.callout).foregroundStyle(Theme.ink)
+            Label("The Guide page explains every screen and setting.", systemImage: "book").font(.callout).foregroundStyle(Theme.ink)
+        }
+    }
+}
+
+// MARK: - Developer mode (password protected)
+
+/// The developer password: only a salted SHA-256 hash is kept (in the app's preferences), never the password itself.
+enum DevPassword {
+    static var isSet: Bool { !(Store.str("devPassHash", "")).isEmpty }
+    private static func hash(_ pw: String, _ salt: String) -> String {
+        SHA256.hash(data: Data((salt + "|" + pw).utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+    static func set(_ pw: String) {
+        let salt = UUID().uuidString
+        Store.set(salt, "devPassSalt"); Store.set(hash(pw, salt), "devPassHash")
+    }
+    static func check(_ pw: String) -> Bool {
+        let salt = Store.str("devPassSalt", ""), h = Store.str("devPassHash", "")
+        return !h.isEmpty && hash(pw, salt) == h
+    }
+}
+
+extension XPTracker {
+    /// Developer mode: ends a Double XP preview straight away.
+    func endDoubleXPPreview() { doubleUntil = nil; save() }
+}
+
+/// Settings → Advanced → Developer mode. Tools for testing what the bot will do on event screens and popups,
+/// without touching the game: a screen tester (reads a screenshot and shows every decision) and previews.
+struct DevModeView: View {
+    @ObservedObject var e: Engine
+    var close: () -> Void
+    @State var unlocked = false
+    @State private var pw = ""
+    @State private var pw2 = ""
+    @State private var wrong = false
+    @State private var result: [(String, String)] = []
+    @State private var testing = false
+    @State private var picked: String?
+    @State private var showPrize = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Label("Developer mode", systemImage: "hammer.fill").font(.title2.weight(.bold))
+                Spacer()
+                if unlocked { Button("Lock") { unlocked = false; pw = "" }.buttonStyle(.borderless) }
+                Button("Done") { close() }.keyboardShortcut(.cancelAction)
+            }
+            .padding(20)
+            Divider()
+            if unlocked { tools } else { lock }
+        }
+        .frame(width: 680, height: 600)
+        .background(Theme.base)
+        .environment(\.colorScheme, .dark)
+    }
+
+    // Password
+    private var lock: some View {
+        VStack(spacing: 14) {
+            Spacer()
+            Image(systemName: "lock.fill").font(.system(size: 38)).foregroundStyle(Theme.muted)
+            if DevPassword.isSet {
+                Text("Enter the developer password").font(.headline)
+                SecureField("Password", text: $pw).textFieldStyle(.roundedBorder).frame(width: 260)
+                    .onSubmit(tryUnlock)
+                if wrong { Text("That's not it.").font(.caption).foregroundStyle(.red) }
+                Button("Unlock", action: tryUnlock).buttonStyle(PillButtonStyle()).disabled(pw.isEmpty)
+            } else {
+                Text("Choose a developer password").font(.headline)
+                Text("Only a scrambled (hashed) copy is saved on this Mac.").font(.caption).subtle()
+                SecureField("Password (6+ characters)", text: $pw).textFieldStyle(.roundedBorder).frame(width: 260)
+                SecureField("Type it again", text: $pw2).textFieldStyle(.roundedBorder).frame(width: 260)
+                if wrong { Text("They don't match, or it's shorter than 6 characters.").font(.caption).foregroundStyle(.red) }
+                Button("Set password") {
+                    guard pw.count >= 6, pw == pw2 else { wrong = true; return }
+                    DevPassword.set(pw); pw = ""; pw2 = ""; wrong = false; unlocked = true
+                }
+                .buttonStyle(PillButtonStyle()).disabled(pw.isEmpty || pw2.isEmpty)
+            }
+            Spacer()
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func tryUnlock() {
+        if DevPassword.check(pw) { unlocked = true; wrong = false; pw = "" } else { wrong = true }
+    }
+
+    // Tools
+    private var tools: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Card(title: "Screen tester", icon: "viewfinder", tint: .teal) {
+                    Text("Reads a game screenshot the way the bot would and shows every decision. Nothing is tapped.").font(.caption).subtle()
+                    HStack {
+                        Menu(picked ?? "Saved samples") {
+                            ForEach(samples, id: \.self) { f in Button(f) { test(SelfCheck.folder.appendingPathComponent(f)) } }
+                        }
+                        .frame(width: 280)
+                        Button("Choose a screenshot…") {
+                            let p = NSOpenPanel(); p.allowedContentTypes = [.png, .jpeg]; p.allowsMultipleSelection = false
+                            if p.runModal() == .OK, let u = p.url { test(u) }
+                        }
+                        if testing { ProgressView().controlSize(.small) }
+                    }
+                    if !result.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(result.indices, id: \.self) { i in
+                                HStack(alignment: .top, spacing: 10) {
+                                    Text(result[i].0).font(.caption.weight(.bold)).foregroundStyle(Theme.muted).frame(width: 120, alignment: .leading)
+                                    Text(result[i].1).font(.caption.monospaced()).foregroundStyle(Theme.ink).textSelection(.enabled)
+                                }
+                            }
+                        }
+                        .padding(10).background(RoundedRectangle(cornerRadius: 10).fill(Theme.panel))
+                    }
+                }
+                Card(title: "Event previews", icon: "sparkles", tint: .purple) {
+                    Text("Shows what you'd see during an event. Off-limits while the bot is running, so a real run is never affected.").font(.caption).subtle()
+                    HStack {
+                        Button(XPTracker.shared.doubleActive ? "End Double XP preview" : "Preview Double XP (2 min)") {
+                            if XPTracker.shared.doubleActive { XPTracker.shared.endDoubleXPPreview() }
+                            else { XPTracker.shared.sawDoubleXP(left: 120) }
+                        }
+                        Button(showPrize ? "Hide event prize" : "Preview an event prize") { showPrize.toggle() }
+                        Button("Send a test alert") { e.notify(.rare, "✨ Epic pulled (test)", "Sample alert from developer mode.") }
+                    }
+                    .disabled(e.running)
+                    if showPrize {
+                        EventRewardCard(reward: EventReward(id: "dev-preview", date: Date(), event: "Christmas", found: "Ornament",
+                                                            prize: "100 coins", amount: 100, kind: "coins", file: nil))
+                            .frame(width: 220)
+                    }
+                }
+            }
+            .padding(20)
+        }
+    }
+
+    private var samples: [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: SelfCheck.folder.path)) ?? [])
+            .filter { $0.hasSuffix(".png") }
+            .sorted { a, b in (a.hasPrefix("sample") ? 0 : 1, a) < (b.hasPrefix("sample") ? 0 : 1, b) }
+    }
+
+    private func test(_ url: URL) {
+        picked = url.lastPathComponent; testing = true; result = []
+        let cats = e.cats, ol = e.openLabel, cl = e.collectLabel
+        Task.detached(priority: .userInitiated) {
+            let final = DevModeView.readScreen(url, cats: cats, openLabel: ol, collectLabel: cl)
+            await MainActor.run { result = final; testing = false }
+        }
+    }
+
+    /// Everything the bot would read and decide on a screenshot (no taps). Also used by `--dev-test`.
+    nonisolated static func readScreen(_ url: URL, cats: Categories, openLabel ol: String, collectLabel cl: String) -> [(String, String)] {
+        var out: [(String, String)] = []
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil), let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+            return [("Error", "Couldn't open that image.")]
+        }
+        let hits = (try? recognizeText(in: img)) ?? []
+        out.append(("Text read", "\(hits.count) lines"))
+        for line in SelfCheck.signature(img, cats: cats, openLabel: ol, collectLabel: cl).split(separator: "\n") {
+            let parts = line.split(separator: ":", maxSplits: 1)
+            out.append((String(parts.first ?? ""), String(parts.count > 1 ? parts[1] : "").trimmingCharacters(in: .whitespaces)))
+        }
+        if let d = PopupKnowledge.read(hits, image: img) {
+            out.append(("Popup", "\(d.kind.rawValue): “\(d.message)” → \(d.button.map { "would press “\($0.text)”" } ?? "leaves it to you")"))
+        }
+        if TradeView.isInbox(hits) {
+            let t = TradeView(hits: hits, image: img, cats: cats)
+            out.append(("Trade", "\(t.from ?? "?"): theirs \(t.theirs.joined(separator: "+")) · mine \(t.mine.joined(separator: "+")) → \(t.unfairReason(cats: cats).map { "unfair: \($0)" } ?? "fair")"))
+        }
+        // Same checks as the Double XP watcher.
+        if hits.contains(where: { $0.low.contains("double xp event") || $0.low.contains("double amount the xp") || $0.low.contains("base level xp") }),
+           let ok = hits.first(where: { $0.low.hasPrefix("got it") }) {
+            out.append(("Double XP", "info popup → would press “\(ok.text)” and start counting Double XP"))
+        } else if let left = XPTracker.doubleXPBanner(hits) {
+            out.append(("Double XP", "banner → on\(left.map { " for \(Int($0) / 3600) h \(Int($0) % 3600 / 60) min" } ?? "")"))
+        }
+        let q = QuestView(hits: hits, cats: cats, image: img)
+        out.append(("Quest screen", "\(q.kind)"))
+        if let ev = EventScreen.read(hits) { out.append(("Event screen", "\(ev.event) · \(ev.page)")) }
+        return out
+    }
+}
+
 // MARK: - Snow theme (until January 1, 2027)
 
 /// The holiday look: pixel snow on top of cards and buttons, a string of lights under the header and light snow
@@ -3389,6 +3759,10 @@ final class Engine: ObservableObject {
     var offersThisVisit = 0
     var inboxStep = 0
     var inboxButtonScrolls = 0
+    var inboxEnteredAt = Date.distantPast     // when the inbox was opened this visit
+    var inboxSeenSig = ""                     // what the inbox showed last look, and since when (taps wait until it holds still)
+    var inboxSeenButtons: [CGPoint?] = []
+    var inboxSeenSince = Date.distantPast
     var lastConnectTry = Date.distantPast
     var lastReopenTry = Date.distantPast
     var lastClaimScan = Date.distantPast
@@ -5267,7 +5641,13 @@ extension Engine {
         switch goal {
         case .inbox:
             questStatus = "Checking trade offers…"
-            if let t = tabButton("inbox", hits) { await press(t, in: win); await settle() }
+            if let t = tabButton("inbox", hits) {
+                // Twice, to be sure it opened (a second tap on the open tab does no harm).
+                await press(t, in: win)
+                try? await Task.sleep(for: .milliseconds(600))
+                await press(t, in: win); await settle()
+                inboxEnteredAt = Date(); inboxStep = 0; inboxSeenSig = ""; inboxButtonScrolls = 0
+            }
         case .market:
             questStatus = "Checking your market offers…"
             if let t = tabButton("trade", hits) { await press(t, in: win); await settle() }
@@ -5338,17 +5718,35 @@ extension Engine {
             let key = "done|" + name + "|" + hits.filter { match($0.text, in: cats.rarities) == nil }.prefix(8).map(\.text).joined()
             if !tradeRecorded.contains(key) { tradeRecorded.insert(key); tradesDone += 1; lifeTrades += 1; if !traders.contains(name) && name != "someone" { XPTracker.shared.add(XP.newTrader, "Trades", "New trader") }; traders.insert(name); note("✓ Trade completed with \(name)"); publishWidget(force: true); notify(.trades, "🤝 Trade completed", "With \(name)") }
         }
-        // Trade requests take a couple of seconds to load after a refresh.
-        if now.timeIntervalSince(inboxRefreshAt) < 2.5 { questStatus = "Waiting for trade requests to load…"; return }
+        // Trade requests take a few seconds to load after a refresh.
+        if now.timeIntervalSince(inboxRefreshAt) < 3 { questStatus = "Waiting for trade requests to load…"; return }
+        // Nothing is tapped until the inbox has held still: the same offer (and buttons) in two looks 1.2 s apart.
+        // A list that's still loading or refreshing can move a button under the tap — that's how a wrong Decline happens.
+        let buttons: [CGPoint?] = [t.accept, t.decline, t.confirm].map { $0.map { CGPoint(x: $0.box.midX, y: $0.box.midY) } }
+        let samePlaces = buttons.count == inboxSeenButtons.count && zip(buttons, inboxSeenButtons).allSatisfy { a, b in
+            switch (a, b) {
+            case (nil, nil): return true
+            case let (p?, q?): return abs(p.x - q.x) < 0.012 && abs(p.y - q.y) < 0.012
+            default: return false
+            }
+        }
+        if t.signature != inboxSeenSig || !samePlaces {
+            inboxSeenSig = t.signature; inboxSeenButtons = buttons; inboxSeenSince = now
+            questStatus = "Reading trade offers…"; return
+        }
+        if now.timeIntervalSince(inboxSeenSince) < 1.2 { return }
         guard let from = t.from else {
             if inboxStep == 0, let a = hits.first(where: { $0.low == "active" && $0.box.midY > 0.8 }) {
                 inboxStep = 1; await press(a, in: win); await settle(); return          // make sure we're on Active
             }
-            if inboxStep <= 1 {
-                // Trade requests can be slow to appear in the game: pull down to refresh (the one place we scroll up).
-                inboxStep = 2; for _ in 0..<3 { await scroll(win, down: false) }
-                inboxRefreshAt = now; questStatus = "Refreshing trade requests…"; return
+            if inboxStep <= 2 {
+                // Trade requests can be slow to appear in the game: pull down to refresh (twice if needed).
+                inboxStep += 1
+                await pullToRefresh(hits, win)
+                inboxRefreshAt = Date(); inboxSeenSig = ""; questStatus = "Refreshing trade requests…"; return
             }
+            // Give it at least 8 s in the inbox before deciding it's empty.
+            if now.timeIntervalSince(inboxEnteredAt) < 8 { questStatus = "Waiting for trade requests to load…"; return }
             note("Inbox: no open trade offers.")
             inboxStep = 0
             doneHere(); await goToMap(hits, win); return
@@ -5364,12 +5762,14 @@ extension Engine {
 
         if let a = t.accept {
             if why == nil {
+                guard let fresh = await steadyTradeButton(\.accept, a, t, win) else { return }
                 note("🤝 Accepting \(desc)")
-                await press(a, in: win); recordTrade(t)
+                await press(fresh, in: win); recordTrade(t)
                 tradeTried[sig] = now
             } else if declineUnfair, !t.theirs.isEmpty, why != "I can't read what they're offering", !(why ?? "").hasPrefix("not sure"), let d = t.decline {
+                guard let fresh = await steadyTradeButton(\.decline, d, t, win) else { return }
                 note("Declining \(desc) — \(why!)")
-                await press(d, in: win); tradeDone.insert(sig)
+                await press(fresh, in: win); tradeDone.insert(sig)
             } else {
                 note("Leaving \(desc) — \(why!)")
                 tradeDone.insert(sig); doneHere(); await goToMap(hits, win); return
@@ -5378,8 +5778,9 @@ extension Engine {
         }
         if let c = t.confirm {
             if why == nil {
+                guard let fresh = await steadyTradeButton(\.confirm, c, t, win) else { return }
                 note("🤝 Confirming \(desc)")
-                await press(c, in: win); recordTrade(t); tradeDone.insert(sig)
+                await press(fresh, in: win); recordTrade(t); tradeDone.insert(sig)
             } else {
                 note("Not confirming \(desc) — \(why!)")
                 tradeDone.insert(sig); doneHere(); await goToMap(hits, win); return
@@ -5392,18 +5793,79 @@ extension Engine {
             tradeDone.insert(sig); doneHere(); await goToMap(hits, win); return
         }
         if why == nil, let hs = t.handshake {
+            // Same check as the buttons: the 🤝 must be in the same place on a fresh look of the same offer.
+            guard let (fresh, _) = await freshTrade(win), fresh.signature == t.signature, let hs2 = fresh.handshake,
+                  hypot(hs2.x - hs.x, hs2.y - hs.y) < 0.012 else {
+                Debug.log("inbox moved before the 🤝 tap — not tapping"); inboxSeenSig = ""; return
+            }
             note("🤝 Starting \(desc)")
             tradeTried[sig] = now
-            await tapAt(hs.x, hs.y, in: win); await settle(); return
+            await tapAt(hs2.x, hs2.y, in: win); await settle(); return
         }
-        // Offer visible but no buttons on screen: they may be just below — look before giving up.
-        if why == nil, inboxButtonScrolls < 2 {
-            inboxButtonScrolls += 1
-            await scroll(win, down: true); await settle(); return
-        }
+        // No buttons on screen: leave it (the bot doesn't scroll down in the inbox).
         inboxButtonScrolls = 0
         note("Leaving \(desc)\(why.map { " — \($0)" } ?? "")")
         tradeDone.insert(sig); doneHere(); await goToMap(hits, win)
+    }
+
+    /// A fresh look at the inbox, read as a trade.
+    private func freshTrade(_ win: SCWindow) async -> (TradeView, [TextHit])? {
+        guard let pair = try? await grab() else { return nil }
+        let (_, img) = pair
+        let hits = await Task.detached(priority: .userInitiated) { (try? recognizeText(in: img)) ?? [] }.value
+        lastFrame = (img, hits)
+        let cats = self.cats
+        let t = await Task.detached(priority: .userInitiated) { TradeView(hits: hits, image: img, cats: cats) }.value
+        return (t, hits)
+    }
+
+    /// Right before tapping Accept, Decline or Confirm: looks again and returns the button only if it's the same
+    /// offer with the same button in the same place (within about 1% of the screen). Anything else — the list
+    /// refreshed, scrolled, or a different offer slid up — and nothing is tapped this time.
+    private func steadyTradeButton(_ which: KeyPath<TradeView, TextHit?>, _ was: TextHit, _ t: TradeView, _ win: SCWindow) async -> TextHit? {
+        guard Date().timeIntervalSince(inboxRefreshAt) > 3 else { return nil }
+        guard let (fresh, _) = await freshTrade(win), fresh.signature == t.signature, let b = fresh[keyPath: which],
+              b.low == was.low, abs(b.box.midX - was.box.midX) < 0.012, abs(b.box.midY - was.box.midY) < 0.012 else {
+            Debug.log("inbox moved before tapping \(was.text) — not tapping, reading again")
+            inboxSeenSig = ""
+            return nil
+        }
+        return b
+    }
+
+    /// Pull-to-refresh in the inbox: a slow drag down from just under the Active/All tabs, started on a spot with
+    /// no button under it (so it can't press Accept, Decline or a 🤝 by mistake).
+    private func pullToRefresh(_ hits: [TextHit], _ win: SCWindow) async {
+        let tabsY = hits.first(where: { ["active", "all"].contains($0.low) && $0.box.midY > 0.75 })?.box.midY ?? 0.85
+        let buttons = hits.filter { ["accept", "decline", "confirm", "counter", "trade"].contains($0.low) || $0.text.contains("🤝") }
+        // Vision coords (y up). Try the middle, then the edges, and use the first spot well clear of any button.
+        let startY = tabsY - 0.06
+        let candidates: [CGFloat] = [0.5, 0.12, 0.88]
+        guard let sx = candidates.first(where: { x in !buttons.contains { abs($0.box.midY - startY) < 0.07 && abs($0.box.midX - x) < 0.2 } }) else {
+            Debug.log("no button-free spot to pull from — refresh skipped"); return
+        }
+        let f = win.frame
+        let from = CGPoint(x: f.minX + sx * f.width, y: f.minY + (1 - startY) * f.height)
+        let to = CGPoint(x: from.x, y: from.y + f.height * 0.35)
+        await borrowInput(win)
+        guard running else { return }
+        await bringGameForward(win, force: true)
+        let src = CGEventSource(stateID: .hidSystemState)
+        func post(_ t: CGEventType, _ p: CGPoint) {
+            lastSyntheticAt = Date()
+            CGEvent(mouseEventSource: src, mouseType: t, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
+        }
+        post(.mouseMoved, from); try? await Task.sleep(for: .milliseconds(40))
+        post(.leftMouseDown, from); try? await Task.sleep(for: .milliseconds(80))
+        for i in 1...20 {
+            let k = CGFloat(i) / 20
+            post(.leftMouseDragged, CGPoint(x: from.x, y: from.y + (to.y - from.y) * k))
+            try? await Task.sleep(for: .milliseconds(18))
+        }
+        try? await Task.sleep(for: .milliseconds(300))      // hold past the refresh point, then let go
+        post(.leftMouseUp, to)
+        giveBack()
+        lastScrollAt = Date()
     }
 
     private func recordTrade(_ t: TradeView) {
@@ -8502,6 +8964,8 @@ struct ContentView: View {
     @State var headerWidth: CGFloat = 0
     @AppStorage("snowTheme") var snowTheme = true
     @State var settingsCategory: SettingsCategory = .quests
+    @State var showSetup = false
+    @State var showDev = false
     @Environment(\.colorScheme) var scheme
     @Environment(\.colorSchemeContrast) var contrast
 
@@ -8551,6 +9015,11 @@ struct ContentView: View {
             }
         }
         .frame(minWidth: 880, minHeight: 640)
+        .uiPolish(e: e, page: lastPage)        // polish.swift (does nothing if that file is removed)
+        // First launch on a fresh install: the setup guide (also from Settings → Advanced).
+        .sheet(isPresented: $showSetup) { SetupGuide(e: e) { showSetup = false } }
+        .sheet(isPresented: $showDev) { DevModeView(e: e) { showDev = false } }
+        .onAppear { if !Store.bool("setupDone", false) && e.lifeQuests == 0 { showSetup = true } }
         .preferredColorScheme(.dark)
         .tint(Theme.accent)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -9730,6 +10199,24 @@ struct ContentView: View {
             if show("now playing music spotify apple background colors album art blur animated media", .advanced) {
                 Section("Now playing background") { NowPlayingSettings() }
             }
+            if show("setup guide first run welcome permissions start again help", .advanced) {
+                Section("Setup guide") {
+                    HStack {
+                        Text("The step-by-step guide that opens on a new install.").font(.callout).subtle()
+                        Spacer()
+                        Button("Run setup guide") { showSetup = true }
+                    }
+                }
+            }
+            if show("developer dev mode password test events simulate", .advanced) {
+                Section("Developer mode") {
+                    HStack {
+                        Text("Test how the bot reads event screens and popups, without touching the game. Needs a password.").font(.callout).subtle()
+                        Spacer()
+                        Button("Open developer mode…") { showDev = true }
+                    }
+                }
+            }
             if show("backup back up export restore data zip save", .advanced) {
                 Section("Backups") { BackupSettings() }
             }
@@ -10263,6 +10750,14 @@ if let i = args.firstIndex(of: "--bg-test") {
         usleep(100_000); print("signed:", BackgroundInput.signedCount); exit(0)
     }
     dispatchMain()
+}
+if let i = args.firstIndex(of: "--dev-test") {
+    // Developer mode's screen tester from the command line: what the bot reads on each screenshot.
+    for f in args[(i + 1)...] where !f.hasPrefix("--") {
+        print("== \(URL(fileURLWithPath: f).lastPathComponent)")
+        for (k, v) in DevModeView.readScreen(URL(fileURLWithPath: f), cats: Categories.defaults, openLabel: "Open for", collectLabel: "Collect") { print("  \(k): \(v)") }
+    }
+    exit(0)
 }
 if args.contains("--now-playing") {
     // Prints what each source reads and the colours the background would use.

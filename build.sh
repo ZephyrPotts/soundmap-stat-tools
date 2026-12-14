@@ -68,7 +68,9 @@ EOF
 }
 
 # App
-swiftc -O -swift-version 5 main.swift -o "$APP/Contents/MacOS/SoundMapTools" \
+# polish.swift (UI touches) is optional: compiled only when it's there.
+SOURCES=(main.swift); [[ -f polish.swift ]] && SOURCES+=(polish.swift)
+swiftc -O -swift-version 5 "${SOURCES[@]}" -o "$APP/Contents/MacOS/SoundMapTools" \
   -framework SwiftUI -framework ScreenCaptureKit -framework Vision -framework WidgetKit
 plist "Soundmap Stat Tools" "Soundmap Stat Tools" "local.soundmaptools" "SoundMapTools" "APPL" \
   '  <key>CFBundleIconFile</key><string>AppIcon</string>
