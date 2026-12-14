@@ -15,7 +15,7 @@
 set -e
 cd "$(dirname "$0")"
 APP="Soundmap Stat Tools.app"
-VERSION="1.1.0"
+VERSION="1.1.1"
 BUILD="$(date +%Y%m%d.%H%M)"
 WEXT="$APP/Contents/PlugIns/QuestWidget.appex"
 RELEASE=0; [[ "$1" == "--release" ]] && RELEASE=1
@@ -47,6 +47,9 @@ iconutil -c icns build/AppIcon.iconset -o "$APP/Contents/Resources/AppIcon.icns"
 # Pictures of shiny chips the shiny check compares new chips with
 if [[ -d ShinyReferences ]]; then cp -R ShinyReferences "$APP/Contents/Resources/ShinyReferences"; fi
 
+# Languages: English (the text in the code) and Spanish (Resources/es.lproj)
+for l in Resources/*.lproj; do [[ -d "$l" ]] && cp -R "$l" "$APP/Contents/Resources/"; done
+
 # Info.plist for the app and the widget (SMTAppGroup tells both where the shared stats file lives)
 plist() {   # name, display name, bundle id, executable, package type, extra keys
   cat <<EOF
@@ -69,11 +72,14 @@ EOF
 
 # App
 # polish.swift (UI touches) is optional: compiled only when it's there.
-SOURCES=(main.swift); [[ -f polish.swift ]] && SOURCES+=(polish.swift)
+# The app's code lives in Sources/ (one file per part). polish.swift (UI touches) is optional.
+SOURCES=(Sources/*.swift); [[ -f polish.swift ]] && SOURCES+=(polish.swift)
 swiftc -O -swift-version 5 "${SOURCES[@]}" -o "$APP/Contents/MacOS/SoundMapTools" \
   -framework SwiftUI -framework ScreenCaptureKit -framework Vision -framework WidgetKit
 plist "Soundmap Stat Tools" "Soundmap Stat Tools" "local.soundmaptools" "SoundMapTools" "APPL" \
   '  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleLocalizations</key><array><string>en</string><string>es</string></array>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSAppleEventsUsageDescription</key><string>To read the song playing in Music or Spotify for the now-playing background (only if you switch it on in Settings).</string>' > "$APP/Contents/Info.plist"
 

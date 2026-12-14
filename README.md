@@ -101,6 +101,8 @@ Check the **Settings** tab before your first run. Selling, trading, market offer
 
 You need the Xcode command line tools (`xcode-select --install`).
 
+The code is in `Sources/`, one file per part (screen reading, safety, quests, trades, pages…). `polish.swift` holds optional UI touches and can be deleted. Spanish text is in `Resources/es.lproj`.
+
 ```bash
 git clone https://github.com/ZephyrPotts/soundmap-stat-tools.git
 cd soundmap-stat-tools
